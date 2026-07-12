@@ -21,6 +21,8 @@ import { MechPreview } from "./preview";
 import { isDeployable } from "./profiles";
 import { BUDGET } from "./protocol";
 
+type CareerRow = { name: string; kills: number; deaths: number; damage_dealt: number; parts_lost: number };
+
 const CHASSIS_BLURB: Record<ChassisKind, string> = {
   biped: "fast · strafe · boost-dash · 2 legs",
   quad: "stable · degrades gracefully · 4 legs",
@@ -31,6 +33,7 @@ export class Garage {
   private root: HTMLElement;
   private cfg: GarageConfig = { chassis: "biped", weapons: ["cannon", null], armor: {}, modules: 0 };
   private preview = new MechPreview();
+  private career: CareerRow[] | null = null;
   onDeploy: (body: Body, cfg: GarageConfig) => void = () => {};
 
   constructor(root: HTMLElement) {
@@ -41,6 +44,33 @@ export class Garage {
   show(note = ""): void {
     this.root.style.display = "flex";
     this.render(note);
+    void this.loadCareer();
+  }
+
+  /** Top-5 all-time pilots from the server's durable /career view. */
+  private async loadCareer(): Promise<void> {
+    if (this.career === null) {
+      try {
+        const port = new URLSearchParams(location.search).get("server") ?? "3000";
+        const res = await fetch(`http://${location.hostname}:${port}/career`);
+        if (!res.ok) return; // fail silently — career is garnish
+        this.career = (await res.json()) as CareerRow[];
+      } catch {
+        return;
+      }
+    }
+    this.fillCareer();
+  }
+
+  private fillCareer(): void {
+    const host = this.root.querySelector("#career");
+    if (!host || !this.career || this.career.length === 0) return;
+    const rows = this.career
+      .slice(0, 5)
+      .map((r) => `<tr><td>${r.name}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.damage_dealt}</td></tr>`)
+      .join("");
+    host.innerHTML = `<h2>career · all-time</h2>
+      <table><tr><th>pilot</th><th>K</th><th>D</th><th>dmg</th></tr>${rows}</table>`;
   }
 
   hide(): void {
@@ -96,6 +126,7 @@ export class Garage {
           <button data-module="-1">−</button><b>${this.cfg.modules ?? 0}</b><button data-module="+1">+</button></div>
         <p class="budget ${okBudget ? "" : "over"}">${cost} / ${BUDGET} pts</p>
         <button id="deploy" ${okBudget && okProfile ? "" : "disabled"}>DEPLOY</button>
+        <div id="career" class="career"></div>
         <p class="hint">WASD move · mouse aim · click fire (hold to charge lasers) · 1/2 weapons · space jump · 2×space jets · shift dash</p>
       </div>`;
 
@@ -133,5 +164,6 @@ export class Garage {
     // the preview canvas survives re-renders; re-attach and show this build
     this.root.querySelector("#preview")!.appendChild(this.preview.canvas);
     this.preview.setBody(body, this.cfg.chassis);
+    this.fillCareer(); // re-renders wipe the career table; repaint from cache
   }
 }

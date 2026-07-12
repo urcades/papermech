@@ -66,6 +66,10 @@ pub enum Fact {
     Spawn { event_id: u64, player: String, at_ms: u64 },
     Despawn { event_id: u64, player: String, at_ms: u64 },
     Salvaged { event_id: u64, player: String, part_id: u64, kind: String, vessel: String, at_ms: u64 },
+    /// Binds a pilot NAME to a player slot from this point in the log onward.
+    /// Emitted on every join/respawn; appended LAST so previously stored
+    /// postcard data (variant indices) still decodes.
+    NameBound { event_id: u64, player: String, name: String, at_ms: u64 },
 }
 
 impl Fact {
@@ -76,7 +80,8 @@ impl Fact {
             | Fact::Kill { event_id, .. }
             | Fact::Spawn { event_id, .. }
             | Fact::Despawn { event_id, .. }
-            | Fact::Salvaged { event_id, .. } => *event_id,
+            | Fact::Salvaged { event_id, .. }
+            | Fact::NameBound { event_id, .. } => *event_id,
         }
     }
 }
@@ -118,6 +123,28 @@ pub enum Cmd {
     Wire { conn_id: u64, cmd: WireCmd },
     Disconnect { conn_id: u64 },
     Tick { now_ms: u64 },
+    /// Read-only query answered by the ingest thread (the single fold owner).
+    /// The JSON reply is pushed down the supplied channel.
+    Query { q: Query, reply: std::sync::mpsc::Sender<String> },
+}
+
+/// Queries over the durable fact log, served over HTTP.
+#[derive(Debug, Clone)]
+pub enum Query {
+    /// All-time per-pilot-NAME stats, computed by a read-time walk of the bag.
+    Career,
+    /// The full ordered fact log (the demo file), optionally capped.
+    Replay { limit: Option<usize> },
+}
+
+/// One all-time career row, keyed by pilot name (not slot).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CareerRow {
+    pub name: String,
+    pub kills: i64,
+    pub deaths: i64,
+    pub damage_dealt: i64,
+    pub parts_lost: i64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -214,6 +241,7 @@ mod tests {
             Fact::Kill { event_id: 3, killer: "a".into(), victim: "b".into(), at_ms: 30 },
             Fact::Spawn { event_id: 4, player: "a".into(), at_ms: 40 },
             Fact::Despawn { event_id: 5, player: "a".into(), at_ms: 50 },
+            Fact::NameBound { event_id: 6, player: "p1".into(), name: "alice".into(), at_ms: 60 },
         ];
         for f in facts {
             let json = serde_json::to_string(&f).unwrap();
