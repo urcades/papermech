@@ -122,3 +122,34 @@ Aesthetic: `MeshLambertMaterial` with `flatShading`, low vertex counts, low-reso
 - Field scavenging / mid-match grafting.
 - paperchain relations (candidate v2: tether/grapple weapons).
 - Sound, mobile controls, matchmaking, auth, persistence across server restarts.
+
+## Addendum (2026-07-12): Salvage system + Tab equipment menu
+
+Approved scope: weapons + armor plates are salvageable; legs/chassis stay
+garage-only. Pickup flow: an on-screen toast when salvage is in range; all
+equipping happens in the Tab menu.
+
+- **Drops (server):** a destroyed arm vessel drops its weapon; a destroyed
+  vessel drops its armor plates; a kill drops everything remaining on the
+  wreck. `DroppedPart{id, kind, pos}` entities live ~45 s and ship in
+  snapshots. Weapon slots become positional (`[Option<WeaponKind>; 2]`,
+  slot 0 = arm-l, slot 1 = arm-r) — this also fixes a latent bug where a
+  right-arm-only mech's fire slot disagreed between client and server.
+- **Pickup rule:** mech alive and within the 3×3 zone (Chebyshev distance
+  ≤ 4.5 u in x/z). `salvage{part_id, target}` wire command; server validates
+  and emits a `Salvaged{player, part_id, kind, vessel}` fact. Salvage
+  ignores the garage budget by design.
+- **Attach rules:** weapon → an arm slot whose vessel is not currently alive
+  (never built, or severed — salvaging re-grows the arm with the new gun);
+  plate → any living vessel under the 4-plate cap (+50 HP).
+- **Client relay:** `Salvaged` maps to a deterministic paperfold patch
+  (insertVessel + port + weapon element via diffBodies; or insertElement for
+  plates). papermold re-judges — a re-armed mech's DISARMED flips off.
+- **paperchain:** dropped parts and mechs form a scene; `salvageable-by`
+  relations (law `fromMax: 1` — one claimant per part) drive the in-range
+  list and are protocol-validated in tests.
+- **Tab menu:** toggles an equipment overlay (game keeps running; pointer
+  lock released). Left: the player's live paperdoll rendered as a 2D diagram
+  from paperdoll's own `deriveLayout` — vessels at derived positions, port
+  connections as lines, per-vessel HP and contained elements. Right:
+  salvage-in-range list with legal equip targets.
