@@ -168,6 +168,9 @@ export class Game {
       this.net.respawn(body);
     }
     this.dead = false;
+    this.fire = [false, false];
+    this.dash = false;
+    this.keys.clear();
     this.garage.hide();
     this.renderer.domElement.requestPointerLock();
   }
