@@ -4,7 +4,7 @@ import type { Body } from "paperdoll";
 
 import { MechMirror, factToPatch } from "./damage";
 import { buildCost, buildMech, validateBody, type ChassisKind, type GarageConfig } from "./mech";
-import { isAlive, isArmed, isDeployable, isMobile, statusLines } from "./profiles";
+import { isAlive, isArmed, isDeployable, isFlightCapable, isMobile, isSensing, statusLines } from "./profiles";
 import { decodeServerMsg, encodeInput, encodeJoin, encodeRespawn } from "./protocol";
 import type { Fact } from "./protocol";
 
@@ -92,6 +92,27 @@ describe("papermold judgments flip on structure", () => {
     m.applyFact(killFact);
     expect(isAlive(m.body)).toBe(false);
     expect(statusLines(m.body, "tracked")).toEqual(["CORE DESTROYED"]);
+  });
+});
+
+describe("head and pack dismemberment", () => {
+  test("every build carries a severable head and pack", () => {
+    const body = buildMech(cfg("biped"));
+    expect("head" in body.vessels).toBe(true);
+    expect("pack" in body.vessels).toBe(true);
+    expect(validateBody(body)).toEqual([]);
+  });
+
+  test("losing the head flips sensing; losing the pack flips flight", () => {
+    const m = new MechMirror(buildMech(cfg("quad")));
+    expect(isSensing(m.body)).toBe(true);
+    expect(isFlightCapable(m.body)).toBe(true);
+    m.applyFact(partDestroyed("head"));
+    expect(isSensing(m.body)).toBe(false);
+    expect(statusLines(m.body, "quad")).toContain("SENSORS OFFLINE");
+    m.applyFact(partDestroyed("pack"));
+    expect(isFlightCapable(m.body)).toBe(false);
+    expect(statusLines(m.body, "quad")).toContain("THRUSTERS DESTROYED");
   });
 });
 

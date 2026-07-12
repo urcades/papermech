@@ -111,6 +111,9 @@ pub struct Mech {
     pub charge_ms: [f64; 2],
     input: InputState,
     input_at_ms: u64,
+    /// Latched jump edge: input packets outpace sim ticks, so a one-packet
+    /// jump press must survive until the next tick evaluates it.
+    jump_latch: bool,
     dash_vel: Vec3,
     next_dash_ms: u64,
     next_fire_ms: [u64; 2],
@@ -156,6 +159,8 @@ impl Mech {
         };
         match vessel {
             "core" => at(0.0, h, 0.0, 1.0, 1.0, 1.0),
+            "head" => at(0.0, h + 1.25, 0.2, 0.32, 0.25, 0.38),
+            "pack" => at(0.0, h + 0.1, -1.25, 0.6, 0.5, 0.3),
             // world +x renders screen-left for the wielder, so the LEFT arm
             // lives at +x (and reads correctly mirrored on facing mechs)
             "arm-l" => at(1.5, h, 0.0, 0.5, 0.5, 1.0),
@@ -332,6 +337,9 @@ impl World {
                 }
             }
         }
+        if vessel == "pack" {
+            drops.push((PartKind::Battery, None));
+        }
         if let Some(plates) = m.armor.remove(vessel) {
             for _ in 0..plates {
                 drops.push((PartKind::Plate, None));
@@ -447,6 +455,7 @@ impl World {
                 charge_ms: [0.0, 0.0],
                 input: InputState::default(),
                 input_at_ms: u64::MAX, // fresh spawn: nothing stale yet
+                jump_latch: false,
                 dash_vel: Vec3::default(),
                 next_dash_ms: 0,
                 next_fire_ms: [0, 0],
@@ -461,6 +470,9 @@ impl World {
     pub fn set_input(&mut self, id: &str, input: InputState) {
         if let Some(m) = self.mechs.get_mut(id) {
             m.input_at_ms = self.now_ms;
+            if input.jump {
+                m.jump_latch = true;
+            }
             m.input = InputState {
                 throttle: input.throttle.clamp(-1.0, 1.0),
                 strafe: input.strafe.clamp(-1.0, 1.0),
@@ -578,15 +590,19 @@ impl World {
             let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y);
             let grounded = m.pos.y <= ground + 1e-6;
             let can_jump = !matches!(m.spec.chassis, crate::parts::Chassis::Tracked);
-            if m.input.jump && grounded && can_jump {
+            if (m.input.jump || m.jump_latch) && grounded && can_jump {
                 m.vy = JUMP_IMPULSE;
             }
+            m.jump_latch = false; // one tick's consideration per press
             // relighting demands recovery AND a released trigger — no
             // pulse-hovering by just holding space through burn-out
             if m.jet_locked && m.energy >= JET_RECOVER && !m.input.jet {
                 m.jet_locked = false;
             }
-            if m.input.jet && !m.jet_locked && m.energy > 0.0 {
+            // no thrusters left on the frame, no flight — dismemberment
+            // with mobility consequences (spec knows if a pack was built)
+            let pack_ok = !m.spec.vessel_hp.contains_key("pack") || m.vessel_hp.contains_key("pack");
+            if m.input.jet && pack_ok && !m.jet_locked && m.energy > 0.0 {
                 m.vy = (m.vy + JET_ACCEL * dt).min(JET_MAX_RISE);
                 m.energy = (m.energy - JET_DRAIN * dt).max(0.0);
                 // burning to zero cuts the jets until the battery recovers —
@@ -670,7 +686,17 @@ impl World {
         for id in shooter_ids {
             let (fire, eye, dir, weapons, alive) = {
                 let m = &self.mechs[&id];
-                (m.input.fire, m.eye(), Self::aim_dir(m.yaw, m.pitch), m.spec.weapons, m.alive)
+                // a blinded mech (sensor head shot off) fires with sway —
+                // deterministic (no RNG in the sim), but ruinous at range
+                let blinded =
+                    m.spec.vessel_hp.contains_key("head") && !m.vessel_hp.contains_key("head");
+                let (sy, sp) = if blinded {
+                    let t = now_ms as f64;
+                    (0.06 * (t / 90.0).sin(), 0.05 * (t / 70.0).cos())
+                } else {
+                    (0.0, 0.0)
+                };
+                (m.input.fire, m.eye(), Self::aim_dir(m.yaw + sy, m.pitch + sp), m.spec.weapons, m.alive)
             };
             if !alive {
                 continue;
@@ -1010,8 +1036,8 @@ mod tests {
         spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
         tick(&mut w, "a", input(1.0, 0.0));
         let m = w.mech("a").unwrap();
-        // yaw 0 faces +z, biped speed 10, dt 0.05 -> z advanced 0.5
-        assert!((m.pos.z - 0.5).abs() < 1e-9, "z = {}", m.pos.z);
+        // yaw 0 faces +z, biped speed 14, dt 0.05 -> z advanced 0.7
+        assert!((m.pos.z - 0.7).abs() < 1e-9, "z = {}", m.pos.z);
         assert_eq!(m.pos.x, 0.0);
     }
 
@@ -1039,7 +1065,7 @@ mod tests {
         inp.dash = true;
         tick(&mut w, "a", inp);
         let z1 = w.mech("a").unwrap().pos.z;
-        assert!(z1 > 0.5, "dash should exceed plain top speed, z = {z1}");
+        assert!(z1 > 0.7, "dash should exceed plain top speed, z = {z1}");
         // immediately dashing again inside cooldown adds no new impulse:
         // dash velocity decays every tick from here on
         let before = w.mech("a").unwrap().dash_vel_magnitude();
@@ -1128,7 +1154,7 @@ mod tests {
         assert!(destroyed);
         let b = w.mech("b").unwrap();
         assert_eq!(b.spec.chassis.leg_vessels().iter().filter(|v| b.vessel_hp.contains_key(**v)).count(), 1);
-        assert_eq!(b.current_speed(), 5.0); // biped with 1 leg
+        assert_eq!(b.current_speed(), 7.0); // biped with 1 leg
     }
 
     #[test]
@@ -1590,6 +1616,65 @@ mod tests {
             tick(&mut w2, "b", input(0.0, 0.0)); // cut jets, fall
         }
         assert_eq!(w2.mech("b").unwrap().pos.y, 21.0, "must land on the catwalk");
+    }
+
+    fn body_with_head_pack(weapons: &[&str]) -> serde_json::Value {
+        let mut b = crate::parts::tests::body("biped", weapons, &[]);
+        b["vessels"]["head"] = serde_json::json!({});
+        b["vessels"]["pack"] = serde_json::json!({});
+        b
+    }
+
+    #[test]
+    fn destroying_the_pack_grounds_the_mech() {
+        let mut w = world();
+        let spec = crate::parts::derive_spec(&body_with_head_pack(&[])).unwrap();
+        w.spawn_mech("a", "a", spec, 0.0, 0.0, 0.0);
+        // jets work with the pack intact
+        let mut jet = input(0.0, 0.0);
+        jet.jet = true;
+        tick(&mut w, "a", jet);
+        assert!(w.mech("a").unwrap().pos.y > 0.0);
+        // wait to land, blow the pack off, jets are dead metal
+        for _ in 0..40 { tick(&mut w, "a", input(0.0, 0.0)); }
+        w.mechs.get_mut("a").unwrap().vessel_hp.remove("pack");
+        for _ in 0..10 { tick(&mut w, "a", jet); }
+        assert_eq!(w.mech("a").unwrap().pos.y, 0.0, "no pack, no flight");
+        // jumping still works: legs are legs
+        let mut jump = input(0.0, 0.0);
+        jump.jump = true;
+        tick(&mut w, "a", jump);
+        assert!(w.mech("a").unwrap().pos.y > 0.0);
+    }
+
+    #[test]
+    fn headless_mechs_fire_with_sway() {
+        let mut w = world();
+        let spec = crate::parts::derive_spec(&body_with_head_pack(&["cannon"])).unwrap();
+        w.spawn_mech("a", "a", spec, 0.0, 0.0, 0.0);
+        w.mechs.get_mut("a").unwrap().vessel_hp.remove("head");
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        w.set_input("a", inp);
+        w.step(w.now_ms + 1300);
+        let t = w.take_tracers();
+        assert_eq!(t.len(), 1);
+        // the shot no longer runs true down +z: sway bent it
+        let dx = (t[0].to.x - t[0].from.x).abs();
+        assert!(dx > 1.0, "expected sway, tracer dx = {dx}");
+    }
+
+    #[test]
+    fn pack_wreckage_drops_a_battery() {
+        let mut w = world();
+        let spec = crate::parts::derive_spec(&body_with_head_pack(&[])).unwrap();
+        w.spawn_mech("b", "b", spec, 0.0, 20.0, 0.0);
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        // aim at the pack? easier: destroy via test access + shed
+        let mut idx = 0;
+        w.mechs.get_mut("b").unwrap().vessel_hp.remove("pack");
+        w.shed_vessel("b", "pack", &mut idx);
+        assert!(w.dropped_parts().any(|p| p.kind == PartKind::Battery));
     }
 
     #[test]

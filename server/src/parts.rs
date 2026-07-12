@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, ENERGY_BASE, ENERGY_CAP, ENERGY_PER_MODULE, POWER_MODULE_COST, WEAPON_VESSEL_HP};
+use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, ENERGY_BASE, ENERGY_CAP, ENERGY_PER_MODULE, HEAD_HP, PACK_HP, POWER_MODULE_COST, WEAPON_VESSEL_HP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chassis {
@@ -40,9 +40,9 @@ impl Chassis {
 
     pub fn top_speed(&self) -> f64 {
         match self {
-            Chassis::Biped => 10.0,
-            Chassis::Quad => 7.0,
-            Chassis::Tracked => 5.0,
+            Chassis::Biped => 14.0,
+            Chassis::Quad => 10.0,
+            Chassis::Tracked => 7.0,
         }
     }
 
@@ -63,15 +63,15 @@ impl Chassis {
         let legs = self.legs_alive(alive);
         match self {
             Chassis::Biped => match legs {
-                2 => 10.0,
-                1 => 5.0,
-                _ => 1.0,
+                2 => 14.0,
+                1 => 7.0,
+                _ => 1.5,
             },
             Chassis::Quad => {
-                if legs == 0 { 1.0 } else { 7.0 * legs as f64 / 4.0 }
+                if legs == 0 { 1.5 } else { 10.0 * legs as f64 / 4.0 }
             }
             Chassis::Tracked => {
-                if legs == 0 { 0.0 } else { 5.0 }
+                if legs == 0 { 0.0 } else { 7.0 }
             }
         }
     }
@@ -253,6 +253,10 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
         }
         let base = if name == "core" {
             CORE_HP
+        } else if name == "head" {
+            HEAD_HP
+        } else if name == "pack" {
+            PACK_HP
         } else if chassis.leg_vessels().contains(&name.as_str()) {
             chassis.leg_hp()
         } else {
@@ -427,6 +431,16 @@ pub mod tests {
     }
 
     #[test]
+    fn head_and_pack_get_their_own_hp() {
+        let mut b = body("biped", &["mg"], &[]);
+        b["vessels"]["head"] = json!({});
+        b["vessels"]["pack"] = json!({});
+        let spec = derive_spec(&b).unwrap();
+        assert_eq!(spec.vessel_hp["head"], 80);
+        assert_eq!(spec.vessel_hp["pack"], 100);
+    }
+
+    #[test]
     fn armor_map_tracks_plates_per_vessel() {
         let spec = derive_spec(&body("biped", &[], &[("core", 2), ("leg-l", 1)])).unwrap();
         assert_eq!(spec.armor.get("core"), Some(&2));
@@ -438,18 +452,18 @@ pub mod tests {
     fn speed_degrades_per_chassis() {
         let alive_all = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
         // biped
-        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l", "leg-r"])), 10.0);
-        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l"])), 5.0);
-        assert_eq!(Chassis::Biped.speed(&alive_all(&[])), 1.0);
+        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l", "leg-r"])), 14.0);
+        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l"])), 7.0);
+        assert_eq!(Chassis::Biped.speed(&alive_all(&[])), 1.5);
         assert!(Chassis::Biped.dash_allowed(&alive_all(&["leg-l", "leg-r"])));
         assert!(!Chassis::Biped.dash_allowed(&alive_all(&["leg-l"])));
         // quad
-        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])), 7.0);
-        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr"])), 3.5);
-        assert_eq!(Chassis::Quad.speed(&alive_all(&[])), 1.0);
+        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])), 10.0);
+        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr"])), 5.0);
+        assert_eq!(Chassis::Quad.speed(&alive_all(&[])), 1.5);
         assert!(!Chassis::Quad.dash_allowed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])));
         // tracked
-        assert_eq!(Chassis::Tracked.speed(&alive_all(&["treads"])), 5.0);
+        assert_eq!(Chassis::Tracked.speed(&alive_all(&["treads"])), 7.0);
         assert_eq!(Chassis::Tracked.speed(&alive_all(&[])), 0.0);
     }
 

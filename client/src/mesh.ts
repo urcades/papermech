@@ -33,6 +33,8 @@ export function vesselBox(vessel: string, chassis: ChassisKind): Box {
     "leg-bl": { x: -1.2, y: 1.25, z: -1.2, hx: 0.4, hy: 1.25, hz: 0.4 },
     "leg-br": { x: 1.2, y: 1.25, z: -1.2, hx: 0.4, hy: 1.25, hz: 0.4 },
     treads: { x: 0, y: 0.5, z: 0, hx: 1.5, hy: 0.5, hz: 2 },
+    head: { x: 0, y: h + 1.25, z: 0.2, hx: 0.32, hy: 0.25, hz: 0.38 },
+    pack: { x: 0, y: h + 0.1, z: -1.25, hx: 0.6, hy: 0.5, hz: 0.3 },
     // structural hubs: pelvis blocks, purely cosmetic
     hips: { x: 0, y: h - 1.4, z: 0, hx: 0.7, hy: 0.3, hz: 0.7 },
     rear: { x: 0, y: h - 1.4, z: -1.0, hx: 0.6, hy: 0.25, hz: 0.6 },
@@ -99,16 +101,8 @@ function buildCore(kit: Kit, hasArmor: boolean): THREE.Group {
   const chestPlate = at(box(1.2, 0.55, 0.3, kit.plate), 0, 0.45, 0.72); // glacis
   chestPlate.rotation.x = -0.25;
   g.add(chestPlate);
-  // sensor head: pod + visor slit + antenna
-  g.add(at(box(0.5, 0.35, 0.6, kit.plate), 0, 0.98, 0.25));
-  g.add(at(box(0.42, 0.09, 0.1, kit.glow), 0, 0.98, 0.56));
-  g.add(at(box(0.04, 0.7, 0.04, kit.joint), 0.28, 1.3, -0.05));
-  // backpack thruster pods (the jets are a real mechanic)
-  for (const sx of [-0.55, 0.55]) {
-    g.add(at(box(0.45, 0.75, 0.35, kit.plate), sx, 0.3, -0.85));
-    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.17, 0.25, 6), kit.joint);
-    g.add(at(nozzle, sx, -0.15, -0.85));
-  }
+  // neck actuator (the head itself is a separate, severable vessel)
+  g.add(at(new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.22, 0.35, 6), kit.joint), 0, 0.95, 0.2));
   // extra armor reads as a collar ridge
   if (hasArmor) g.add(at(box(1.85, 0.2, 1.6, kit.accent), 0, 0.85, 0));
   return g;
@@ -176,6 +170,29 @@ function buildTreads(kit: Kit, hasArmor: boolean): THREE.Group {
   const ring = new THREE.Mesh(new THREE.CylinderGeometry(0.75, 0.85, 0.3, 8), kit.plate);
   g.add(at(ring, 0, 0.62, 0)); // turret ring under the core
   if (hasArmor) g.add(at(box(3.2, 0.18, 4.1, kit.accent), 0, 0.52, 0));
+  return g;
+}
+
+/** Sensor head: pod + glowing visor + antenna. Shoot it off = SENSORS OFFLINE. */
+function buildHead(kit: Kit): THREE.Group {
+  const g = new THREE.Group();
+  g.add(at(box(0.55, 0.4, 0.65, kit.plate), 0, 0, 0));
+  g.add(at(box(0.46, 0.1, 0.1, kit.glow), 0, 0.02, 0.34)); // visor slit
+  g.add(at(box(0.04, 0.75, 0.04, kit.joint), 0.24, 0.45, -0.2)); // antenna
+  g.add(at(box(0.2, 0.1, 0.3, kit.accent), 0, 0.24, 0.05)); // crest
+  return g;
+}
+
+/** Thruster pack: twin pods + nozzles. Shoot it off = no more flight. */
+function buildPack(kit: Kit): THREE.Group {
+  const g = new THREE.Group();
+  g.add(at(box(1.1, 0.35, 0.45, kit.plate), 0, 0.32, 0)); // manifold
+  for (const sx of [-0.35, 0.35]) {
+    g.add(at(box(0.42, 0.8, 0.4, kit.hull), sx, -0.1, 0)); // pod
+    const nozzle = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.17, 0.28, 6), kit.joint);
+    g.add(at(nozzle, sx, -0.6, 0));
+    g.add(at(box(0.2, 0.05, 0.2, kit.glow), sx, -0.75, 0)); // burn glow
+  }
   return g;
 }
 
@@ -287,6 +304,12 @@ export function compileMesh(body: Body, chassis: ChassisKind, tint: number): THR
     switch (vessel) {
       case "core":
         assembly = buildCore(kit, armored("core"));
+        break;
+      case "head":
+        assembly = buildHead(kit);
+        break;
+      case "pack":
+        assembly = buildPack(kit);
         break;
       case "hips":
         assembly = buildHips(kit, chassis === "quad");

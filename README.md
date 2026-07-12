@@ -78,6 +78,16 @@ Garage **power modules** add +50 max energy each but cost 100 pts and
 0.5 u/s of top speed. Airborne mechs clear low cover and can land on
 obstacle tops.
 
+## Dismemberment targets
+
+Every frame carries two soft precision targets beyond arms and legs, both
+severable paperdoll vessels with real consequences:
+
+- **head** (80 HP): shoot it off and the victim's fire develops a
+  deterministic aim sway — "SENSORS OFFLINE" on their HUD.
+- **pack** (100 HP): the thrusters. Destroy it and the mech cannot fly at
+  all (jumping still works — legs are legs). The wreckage drops a battery.
+
 ## Weapons
 
 | | class | behavior |
@@ -114,8 +124,8 @@ paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 ## Tests
 
 ```sh
-cd server && cargo test    # 44 tests: parts, sim, engine + fold views
-npm test                   # 31 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 54 tests: parts, sim, engine + fold views
+npm test                   # 34 tests: garage builds, profiles, patches, mesh
 ```
 
 ## Layout

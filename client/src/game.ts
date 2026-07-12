@@ -15,7 +15,7 @@ import { statusLines } from "./profiles";
 import type { Fact, GameStateView, InputState, MechView, Snapshot } from "./protocol";
 
 const ARENA_HALF = 60;
-const INTERP_DELAY_MS = 100;
+const INTERP_DELAY_MS = 70;
 const PIXELATE = 0.35; // render-target scale: the PS1 crunch
 const TINTS = [0xff8844, 0x44aaff, 0x66dd66, 0xdd66dd];
 
@@ -180,7 +180,7 @@ export class Game {
     (window as unknown as Record<string, unknown>).__mech = this; // debug/bot access
 
     this.loop();
-    setInterval(() => this.pushInput(), 33);
+    setInterval(() => this.pushInput(), 16); // 60 Hz: twitch inputs land next tick
     window.addEventListener("resize", () => this.onResize());
   }
 

@@ -8,14 +8,16 @@ pub const ARENA_HALF: f64 = 60.0;
 pub const BUDGET: i64 = 1000;
 pub const CORE_HP: i64 = 300;
 pub const WEAPON_VESSEL_HP: i64 = 100;
+pub const HEAD_HP: i64 = 80;
+pub const PACK_HP: i64 = 100;
 pub const ARMOR_PLATE_COST: i64 = 50;
 pub const ARMOR_PLATE_HP: i64 = 50;
 pub const ARMOR_MAX_PER_VESSEL: usize = 4;
 pub const MAX_PLAYERS: usize = 4;
 pub const KILL_FEED_LEN: usize = 8;
 
-pub const DASH_IMPULSE: f64 = 25.0;
-pub const DASH_COOLDOWN_MS: u64 = 2000;
+pub const DASH_IMPULSE: f64 = 30.0;
+pub const DASH_COOLDOWN_MS: u64 = 1200;
 
 pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
 pub const PART_TTL_MS: u64 = 120_000;
@@ -32,13 +34,13 @@ pub const JET_DRAIN: f64 = 32.0; // per second
 /// Hitting 0 energy cuts the jets until the battery recovers to this level.
 pub const JET_RECOVER: f64 = 20.0;
 /// Landing faster than this stomps whatever you land on.
-pub const STOMP_MIN_SPEED: f64 = 12.0;
+pub const STOMP_MIN_SPEED: f64 = 16.0;
 pub const STOMP_DMG_PER_SPEED: f64 = 10.0;
 pub const STOMP_RADIUS: f64 = 2.5;
-pub const JET_ACCEL: f64 = 40.0;
-pub const JET_MAX_RISE: f64 = 8.0;
-pub const JUMP_IMPULSE: f64 = 10.0;
-pub const GRAVITY: f64 = 25.0;
+pub const JET_ACCEL: f64 = 80.0;
+pub const JET_MAX_RISE: f64 = 12.0;
+pub const JUMP_IMPULSE: f64 = 13.0;
+pub const GRAVITY: f64 = 40.0;
 pub const CEILING: f64 = 120.0;
 /// Inputs older than this are zeroed — a silent client stops acting.
 pub const INPUT_STALE_MS: u64 = 2000;

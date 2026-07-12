@@ -34,6 +34,8 @@ export const PROFILES: PapermoldDocument = {
     "mobile-biped": { atLeast: { n: 1, of: CHASSIS_LEGS.biped.map(legCheck) } },
     "mobile-quad": { atLeast: { n: 1, of: CHASSIS_LEGS.quad.map(legCheck) } },
     "mobile-tracked": { atLeast: { n: 1, of: CHASSIS_LEGS.tracked.map(legCheck) } },
+    sensing: { vessels: { head: { exists: true } } },
+    "flight-capable": { vessels: { pack: { exists: true } } },
     armed: {
       atLeast: {
         n: 1,
@@ -62,6 +64,14 @@ export function isArmed(body: Body): boolean {
   return conforms(body, PROFILES, "armed");
 }
 
+export function isSensing(body: Body): boolean {
+  return conforms(body, PROFILES, "sensing");
+}
+
+export function isFlightCapable(body: Body): boolean {
+  return conforms(body, PROFILES, "flight-capable");
+}
+
 /** Human-readable reasons a body fails a profile (for garage/HUD). */
 export function judgeReasons(body: Body, profileId: string): string[] {
   return judge(body, PROFILES, profileId).map((e) => e.message);
@@ -73,5 +83,7 @@ export function statusLines(body: Body, chassis: ChassisKind): string[] {
   if (!isAlive(body)) return ["CORE DESTROYED"];
   if (!isMobile(body, chassis)) lines.push("MOBILITY LOST");
   if (!isArmed(body)) lines.push("DISARMED");
+  if (!isSensing(body)) lines.push("SENSORS OFFLINE");
+  if (!isFlightCapable(body)) lines.push("THRUSTERS DESTROYED");
   return lines;
 }

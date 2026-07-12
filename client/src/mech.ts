@@ -79,6 +79,17 @@ export function buildMech(cfg: GarageConfig): Body {
   const core: Vessel = { ports: {}, contains: [...armorOf("core"), ...modules] };
   vessels["core"] = core;
 
+  // every frame carries a sensor head and a thruster pack — both are
+  // precision dismemberment targets (blind / ground the mech)
+  core.ports!.top = { vessel: "head", side: "bottom" };
+  vessels["head"] = {
+    ports: {
+      bottom: { vessel: "core", side: "top" },
+      left: { vessel: "pack", side: "right" },
+    },
+  };
+  vessels["pack"] = { ports: { right: { vessel: "head", side: "left" } } };
+
   // weapon arms: slot 0 on the left, slot 1 on the right
   const [w0, w1] = cfg.weapons;
   if (w0) {
