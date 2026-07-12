@@ -17,6 +17,9 @@ pub const KILL_FEED_LEN: usize = 8;
 pub const DASH_IMPULSE: f64 = 25.0;
 pub const DASH_COOLDOWN_MS: u64 = 2000;
 
+pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
+pub const PART_TTL_MS: u64 = 45_000;
+
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding
 /// (postcard) cannot represent internally-tagged enums. On the JSON wire a
@@ -29,6 +32,7 @@ pub enum Fact {
     Kill { event_id: u64, killer: String, victim: String, at_ms: u64 },
     Spawn { event_id: u64, player: String, at_ms: u64 },
     Despawn { event_id: u64, player: String, at_ms: u64 },
+    Salvaged { event_id: u64, player: String, part_id: u64, kind: String, vessel: String, at_ms: u64 },
 }
 
 impl Fact {
@@ -38,7 +42,8 @@ impl Fact {
             | Fact::PartDestroyed { event_id, .. }
             | Fact::Kill { event_id, .. }
             | Fact::Spawn { event_id, .. }
-            | Fact::Despawn { event_id, .. } => *event_id,
+            | Fact::Despawn { event_id, .. }
+            | Fact::Salvaged { event_id, .. } => *event_id,
         }
     }
 }
@@ -66,6 +71,7 @@ pub enum WireCmd {
         input: InputState,
     },
     Respawn { body: serde_json::Value },
+    Salvage { part_id: u64, target: String },
 }
 
 /// Commands entering the ingest thread: wire commands stamped with the
@@ -103,6 +109,13 @@ pub struct ProjectileView {
     pub vel: Vec3,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct DroppedPartView {
+    pub id: u64,
+    pub kind: String,
+    pub pos: Vec3,
+}
+
 /// One hitscan shot this tick, for client tracer rendering only.
 #[derive(Debug, Clone, Serialize)]
 pub struct TracerView {
@@ -117,6 +130,7 @@ pub struct Snapshot {
     pub mechs: Vec<MechView>,
     pub projectiles: Vec<ProjectileView>,
     pub tracers: Vec<TracerView>,
+    pub parts: Vec<DroppedPartView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

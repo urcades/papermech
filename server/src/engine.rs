@@ -141,6 +141,7 @@ impl Engine {
                     vec![]
                 }
                 WireCmd::Respawn { body } => self.respawn(conn_id, body),
+                WireCmd::Salvage { part_id, target } => self.salvage(conn_id, part_id, &target),
             },
             Cmd::Disconnect { conn_id } => self.disconnect(conn_id),
             Cmd::Tick { now_ms } => self.tick(now_ms),
@@ -196,6 +197,26 @@ impl Engine {
         vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] })]
     }
 
+    fn salvage(&mut self, conn_id: u64, part_id: u64, target: &str) -> Vec<Outbound> {
+        let Some(p) = self.player_by_conn(conn_id).cloned() else {
+            return vec![Outbound::To(conn_id, ServerMsg::Reject { reason: "join first".into() })];
+        };
+        match self.world.salvage(&p.player_id, part_id, target) {
+            Ok(mut fact) => {
+                let id = self.fact_id();
+                if let Fact::Salvaged { event_id, .. } = &mut fact {
+                    *event_id = id;
+                }
+                self.st.wtx(|tx| tx.insert(&fact));
+                vec![
+                    Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
+                    Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
+                ]
+            }
+            Err(reason) => vec![Outbound::To(conn_id, ServerMsg::Reject { reason })],
+        }
+    }
+
     fn disconnect(&mut self, conn_id: u64) -> Vec<Outbound> {
         let Some(idx) = self.players.iter().position(|p| p.conn_id == conn_id) else {
             return vec![];
@@ -221,7 +242,8 @@ impl Engine {
                 | Fact::PartDestroyed { event_id, .. }
                 | Fact::Kill { event_id, .. }
                 | Fact::Spawn { event_id, .. }
-                | Fact::Despawn { event_id, .. } => *event_id = id,
+                | Fact::Despawn { event_id, .. }
+                | Fact::Salvaged { event_id, .. } => *event_id = id,
             }
         }
         let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
@@ -264,6 +286,11 @@ impl Engine {
                 .world
                 .projectiles()
                 .map(|(pos, vel)| ProjectileView { pos, vel })
+                .collect(),
+            parts: self
+                .world
+                .dropped_parts()
+                .map(|p| DroppedPartView { id: p.id, kind: p.kind.as_str().to_string(), pos: p.pos })
                 .collect(),
         }
     }

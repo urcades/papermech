@@ -133,13 +133,18 @@ impl WeaponKind {
     }
 }
 
+pub const ARM_SLOTS: [&str; 2] = ["arm-l", "arm-r"];
+
 #[derive(Debug, Clone)]
 pub struct MechSpec {
     pub chassis: Chassis,
     pub cost: i64,
     pub vessel_hp: BTreeMap<String, i64>,
-    /// (vessel name, weapon) in stable order: arm-l then arm-r.
-    pub weapons: Vec<(String, WeaponKind)>,
+    /// Positional: slot 0 = arm-l, slot 1 = arm-r. Fixed so client fire
+    /// slots always agree with the server, whatever is equipped.
+    pub weapons: [Option<WeaponKind>; 2],
+    /// Armor plates per vessel — tracked so destroyed vessels drop them.
+    pub armor: BTreeMap<String, u32>,
 }
 
 pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
@@ -164,7 +169,8 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
     };
 
     let mut vessel_hp: BTreeMap<String, i64> = BTreeMap::new();
-    let mut weapons: Vec<(String, WeaponKind)> = Vec::new();
+    let mut weapons: [Option<WeaponKind>; 2] = [None, None];
+    let mut armor_map: BTreeMap<String, u32> = BTreeMap::new();
     let mut cost = chassis.cost();
 
     for (name, vessel) in vessels {
@@ -207,21 +213,23 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
         }
         cost += armor as i64 * ARMOR_PLATE_COST;
         vessel_hp.insert(name.clone(), base + armor as i64 * ARMOR_PLATE_HP);
+        if armor > 0 {
+            armor_map.insert(name.clone(), armor as u32);
+        }
         if let Some(kind) = vessel_weapon {
+            let Some(slot) = ARM_SLOTS.iter().position(|a| a == name) else {
+                return Err(format!("weapon outside an arm hardpoint: {name}"));
+            };
             cost += kind.cost();
-            weapons.push((name.clone(), kind));
+            weapons[slot] = Some(kind);
         }
     }
 
-    if weapons.len() > 2 {
-        return Err("more than 2 weapons".to_string());
-    }
-    weapons.sort_by(|a, b| a.0.cmp(&b.0));
     if cost > BUDGET {
         return Err(format!("build costs {cost}, budget is {BUDGET}"));
     }
 
-    Ok(MechSpec { chassis, cost, vessel_hp, weapons })
+    Ok(MechSpec { chassis, cost, vessel_hp, weapons, armor: armor_map })
 }
 
 #[cfg(test)]
@@ -270,7 +278,7 @@ pub mod tests {
         assert_eq!(spec.vessel_hp["leg-l"], 150);
         assert_eq!(spec.vessel_hp["leg-r"], 150);
         assert_eq!(spec.vessel_hp["arm-l"], 100);
-        assert_eq!(spec.weapons, vec![("arm-l".to_string(), WeaponKind::Mg), ("arm-r".to_string(), WeaponKind::Cannon)]);
+        assert_eq!(spec.weapons, [Some(WeaponKind::Mg), Some(WeaponKind::Cannon)]);
     }
 
     #[test]
@@ -320,11 +328,27 @@ pub mod tests {
     }
 
     #[test]
-    fn rejects_three_weapons() {
-        // hand-build a body with 3 weapon arms
+    fn rejects_weapons_outside_arm_hardpoints() {
         let mut b = body("biped", &["mg", "mg"], &[]);
         b["vessels"]["arm-x"] = json!({"contains": [{"kind":"weapon","type":"mg","id":"x"}]});
         assert!(derive_spec(&b).is_err());
+    }
+
+    #[test]
+    fn right_arm_only_lands_in_slot_one() {
+        // regression: a lone right-arm weapon must be slot 1, matching the client
+        let mut b = body("biped", &[], &[]);
+        b["vessels"]["arm-r"] = json!({"contains": [{"kind":"weapon","type":"cannon","id":"c"}]});
+        let spec = derive_spec(&b).unwrap();
+        assert_eq!(spec.weapons, [None, Some(WeaponKind::Cannon)]);
+    }
+
+    #[test]
+    fn armor_map_tracks_plates_per_vessel() {
+        let spec = derive_spec(&body("biped", &[], &[("core", 2), ("leg-l", 1)])).unwrap();
+        assert_eq!(spec.armor.get("core"), Some(&2));
+        assert_eq!(spec.armor.get("leg-l"), Some(&1));
+        assert_eq!(spec.armor.get("leg-r"), None);
     }
 
     #[test]

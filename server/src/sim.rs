@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{ARENA_HALF, DASH_COOLDOWN_MS, DASH_IMPULSE, Fact, InputState, TracerView, Vec3};
+use crate::model::{ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP, DASH_COOLDOWN_MS, DASH_IMPULSE, Fact, InputState, PART_TTL_MS, SALVAGE_RANGE, TracerView, Vec3, WEAPON_VESSEL_HP};
+use crate::parts::{ARM_SLOTS, WeaponKind};
 use crate::parts::MechSpec;
 
 const MECH_RADIUS: f64 = 1.0;
@@ -91,6 +92,7 @@ pub struct Mech {
     pub pitch: f64,
     pub vel: Vec3,
     pub alive: bool,
+    pub armor: BTreeMap<String, u32>,
     input: InputState,
     dash_vel: Vec3,
     next_dash_ms: u64,
@@ -147,6 +149,32 @@ impl Mech {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    Weapon(WeaponKind),
+    Plate,
+}
+
+impl PartKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PartKind::Weapon(WeaponKind::Mg) => "mg",
+            PartKind::Weapon(WeaponKind::Cannon) => "cannon",
+            PartKind::Weapon(WeaponKind::Rocket) => "rocket",
+            PartKind::Plate => "plate",
+        }
+    }
+}
+
+/// One salvageable part lying in the arena.
+#[derive(Debug, Clone)]
+pub struct DroppedPart {
+    pub id: u64,
+    pub kind: PartKind,
+    pub pos: Vec3,
+    expires_ms: u64,
+}
+
 struct Projectile {
     owner: String,
     pos: Vec3,
@@ -161,6 +189,8 @@ pub struct World {
     projectiles: Vec<Projectile>,
     obstacles: Vec<Aabb>,
     tracers: Vec<TracerView>,
+    dropped: Vec<DroppedPart>,
+    next_part_id: u64,
     pub now_ms: u64,
     next_event_id: u64,
 }
@@ -185,7 +215,7 @@ pub fn arena_obstacles() -> Vec<Aabb> {
 
 impl World {
     pub fn new(obstacles: Vec<Aabb>) -> World {
-        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, tracers: Vec::new(), now_ms: 0, next_event_id: 0 }
+        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, tracers: Vec::new(), dropped: Vec::new(), next_part_id: 0, now_ms: 0, next_event_id: 0 }
     }
 
     pub fn obstacles(&self) -> &[Aabb] {
@@ -208,8 +238,100 @@ impl World {
         self.projectiles.len()
     }
 
+    pub fn dropped_parts(&self) -> impl Iterator<Item = &DroppedPart> {
+        self.dropped.iter()
+    }
+
+    fn drop_part(&mut self, kind: PartKind, around: Vec3, idx: usize) {
+        // deterministic scatter ring around the wreck
+        let a = idx as f64 * 2.4;
+        self.dropped.push(DroppedPart {
+            id: self.next_part_id,
+            kind,
+            pos: Vec3::new(
+                (around.x + a.cos() * 2.5).clamp(-ARENA_HALF, ARENA_HALF),
+                0.0,
+                (around.z + a.sin() * 2.5).clamp(-ARENA_HALF, ARENA_HALF),
+            ),
+            expires_ms: self.now_ms + PART_TTL_MS,
+        });
+        self.next_part_id += 1;
+    }
+
+    /// Everything a destroyed vessel sheds: its weapon (arms) and its plates.
+    fn shed_vessel(&mut self, victim: &str, vessel: &str, base_idx: &mut usize) {
+        let Some(m) = self.mechs.get_mut(victim) else { return };
+        let pos = m.pos;
+        let mut drops: Vec<PartKind> = Vec::new();
+        if let Some(slot) = ARM_SLOTS.iter().position(|a| *a == vessel) {
+            if let Some(kind) = m.spec.weapons[slot].take() {
+                drops.push(PartKind::Weapon(kind));
+            }
+        }
+        if let Some(plates) = m.armor.remove(vessel) {
+            for _ in 0..plates {
+                drops.push(PartKind::Plate);
+            }
+        }
+        for kind in drops {
+            self.drop_part(kind, pos, *base_idx);
+            *base_idx += 1;
+        }
+    }
+
+    /// Salvage `part_id` onto `target` for `player`. Validates range and
+    /// attach rules; returns the fact to log (event_id stamped by the engine).
+    pub fn salvage(&mut self, player: &str, part_id: u64, target: &str) -> Result<Fact, String> {
+        let Some(m) = self.mechs.get(player) else { return Err("no such mech".into()) };
+        if !m.alive {
+            return Err("dead mechs cannot salvage".into());
+        }
+        let Some(pi) = self.dropped.iter().position(|p| p.id == part_id) else {
+            return Err("part is gone".into());
+        };
+        let part = self.dropped[pi].clone();
+        let cheb = (part.pos.x - m.pos.x).abs().max((part.pos.z - m.pos.z).abs());
+        if cheb > SALVAGE_RANGE {
+            return Err("part out of range".into());
+        }
+        let m = self.mechs.get_mut(player).unwrap();
+        match part.kind {
+            PartKind::Weapon(kind) => {
+                let Some(slot) = ARM_SLOTS.iter().position(|a| *a == target) else {
+                    return Err(format!("{target} is not a weapon hardpoint"));
+                };
+                if m.vessel_hp.contains_key(target) {
+                    return Err(format!("{target} already carries a working arm"));
+                }
+                m.vessel_hp.insert(target.to_string(), WEAPON_VESSEL_HP);
+                m.spec.weapons[slot] = Some(kind);
+            }
+            PartKind::Plate => {
+                let Some(hp) = m.vessel_hp.get_mut(target) else {
+                    return Err(format!("no living vessel {target}"));
+                };
+                let plates = m.armor.entry(target.to_string()).or_insert(0);
+                if *plates as usize >= ARMOR_MAX_PER_VESSEL {
+                    return Err(format!("{target} is already fully plated"));
+                }
+                *plates += 1;
+                *hp += ARMOR_PLATE_HP;
+            }
+        }
+        self.dropped.remove(pi);
+        Ok(Fact::Salvaged {
+            event_id: 0,
+            player: player.to_string(),
+            part_id,
+            kind: part.kind.as_str().to_string(),
+            vessel: target.to_string(),
+            at_ms: self.now_ms,
+        })
+    }
+
     pub fn spawn_mech(&mut self, id: &str, name: &str, spec: MechSpec, x: f64, z: f64, yaw: f64) {
         let vessel_hp = spec.vessel_hp.clone();
+        let armor = spec.armor.clone();
         self.mechs.insert(
             id.to_string(),
             Mech {
@@ -222,6 +344,7 @@ impl World {
                 pitch: 0.0,
                 vel: Vec3::default(),
                 alive: true,
+                armor,
                 input: InputState::default(),
                 dash_vel: Vec3::default(),
                 next_dash_ms: 0,
@@ -262,6 +385,7 @@ impl World {
         let dt = (now_ms.saturating_sub(self.now_ms)) as f64 / 1000.0;
         self.now_ms = now_ms;
         self.tracers.clear();
+        self.dropped.retain(|p| p.expires_ms > now_ms);
         let mut facts = Vec::new();
 
         self.step_movement(dt, now_ms);
@@ -349,17 +473,18 @@ impl World {
         for id in shooter_ids {
             let (fire, eye, dir, weapons, alive) = {
                 let m = &self.mechs[&id];
-                (m.input.fire, m.eye(), Self::aim_dir(m.yaw, m.pitch), m.spec.weapons.clone(), m.alive)
+                (m.input.fire, m.eye(), Self::aim_dir(m.yaw, m.pitch), m.spec.weapons, m.alive)
             };
             if !alive {
                 continue;
             }
-            for (slot, (vessel, kind)) in weapons.iter().enumerate().take(2) {
+            for (slot, vessel) in ARM_SLOTS.iter().enumerate() {
+                let Some(kind) = weapons[slot] else { continue };
                 let stats = kind.stats();
                 let can_fire = {
                     let m = &self.mechs[&id];
                     fire[slot]
-                        && m.vessel_hp.contains_key(vessel) // severed arm can't shoot
+                        && m.vessel_hp.contains_key(*vessel) // severed arm can't shoot
                         && now_ms >= m.next_fire_ms[slot]
                 };
                 if !can_fire {
@@ -494,11 +619,20 @@ impl World {
             if destroyed {
                 let m = self.mechs.get_mut(&victim).unwrap();
                 m.vessel_hp.remove(&vessel);
+                let mut drop_idx = self.next_part_id as usize;
                 if vessel == "core" {
-                    m.alive = false;
+                    self.mechs.get_mut(&victim).unwrap().alive = false;
+                    // the wreck sheds everything still attached
+                    self.shed_vessel(&victim, "core", &mut drop_idx);
+                    let remaining: Vec<String> =
+                        self.mechs[&victim].vessel_hp.keys().cloned().collect();
+                    for v in remaining {
+                        self.shed_vessel(&victim, &v, &mut drop_idx);
+                    }
                     let event_id = self.next_fact_id();
                     facts.push(Fact::Kill { event_id, killer: shooter, victim, at_ms: now_ms });
                 } else {
+                    self.shed_vessel(&victim, &vessel, &mut drop_idx);
                     let event_id = self.next_fact_id();
                     facts.push(Fact::PartDestroyed { event_id, victim, vessel, by: shooter, at_ms: now_ms });
                 }
@@ -718,6 +852,95 @@ mod tests {
         assert_eq!(tracers.len(), 1);
         assert!(!tracers[0].hit);
         assert_eq!(tracers[0].to.z, 500.0);
+    }
+
+    fn destroy_leg(w: &mut World, shooter: &str) {
+        // pound b's right leg until a PartDestroyed lands
+        for _ in 0..12 {
+            let mut inp = input(0.0, 0.0);
+            inp.pitch = (-(3.0 - 1.5) / 20.0f64).atan();
+            inp.fire = [true, false];
+            w.set_input(shooter, inp);
+            let facts = w.step(w.now_ms + 1300);
+            if facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { .. })) {
+                return;
+            }
+        }
+        panic!("never destroyed the leg");
+    }
+
+    #[test]
+    fn destroyed_armored_leg_drops_plates() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.6, 0.0));
+        // b with 2 plates on leg-r
+        let b = crate::parts::tests::body("biped", &[], &[("leg-r", 2), ("leg-l", 2)]);
+        let spec = crate::parts::derive_spec(&b).unwrap();
+        w.spawn_mech("b", "b", spec, 0.0, 20.0, 0.0);
+        destroy_leg(&mut w, "a");
+        let plates = w.dropped_parts().filter(|p| p.kind == PartKind::Plate).count();
+        assert_eq!(plates, 2); // only the destroyed leg's plates
+    }
+
+    #[test]
+    fn kill_sheds_the_whole_wreck() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        spawn(&mut w, "b", "biped", &["mg", "rocket"], (0.0, 20.0));
+        for _ in 0..10 {
+            let mut inp = input(0.0, 0.0);
+            inp.fire = [true, false];
+            w.set_input("a", inp);
+            let facts = w.step(w.now_ms + 1300);
+            if facts.iter().any(|f| matches!(f, crate::model::Fact::Kill { .. })) {
+                break;
+            }
+        }
+        let weapons: Vec<_> = w.dropped_parts().filter(|p| matches!(p.kind, PartKind::Weapon(_))).collect();
+        assert_eq!(weapons.len(), 2, "wreck should shed both weapons");
+    }
+
+    #[test]
+    fn salvage_regrows_a_severed_arm_and_it_fires_again() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        // drop a cannon next to a by hand
+        w.drop_part(PartKind::Weapon(WeaponKind::Cannon), Vec3::new(1.0, 0.0, 1.0), 0);
+        let part_id = w.dropped_parts().next().unwrap().id;
+        // arm-r is empty (never built): salvage onto it
+        let fact = w.salvage("a", part_id, "arm-r").unwrap();
+        assert!(matches!(fact, crate::model::Fact::Salvaged { ref vessel, .. } if vessel == "arm-r"));
+        let m = w.mech("a").unwrap();
+        assert_eq!(m.spec.weapons[1], Some(WeaponKind::Cannon));
+        assert!(m.vessel_hp.contains_key("arm-r"));
+        assert_eq!(w.dropped_parts().count(), 0);
+        // and it actually fires from slot 1
+        spawn(&mut w, "b", "tracked", &[], (0.0, 20.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [false, true];
+        w.set_input("a", inp);
+        let facts = w.step(w.now_ms + 1300);
+        assert!(facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { .. })), "{facts:?}");
+    }
+
+    #[test]
+    fn salvage_rejections() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        w.drop_part(PartKind::Weapon(WeaponKind::Mg), Vec3::new(30.0, 0.0, 30.0), 0);
+        w.drop_part(PartKind::Plate, Vec3::new(1.0, 0.0, 1.0), 1);
+        let far = w.dropped_parts().next().unwrap().id;
+        let plate = w.dropped_parts().nth(1).unwrap().id;
+        assert!(w.salvage("a", far, "arm-r").unwrap_err().contains("range"));
+        assert!(w.salvage("a", plate, "arm-x").unwrap_err().contains("no living vessel"));
+        // occupied arm rejected for weapons
+        w.drop_part(PartKind::Weapon(WeaponKind::Mg), Vec3::new(1.0, 0.0, 1.0), 2);
+        let near_gun = w.dropped_parts().nth(2).unwrap().id;
+        assert!(w.salvage("a", near_gun, "arm-l").unwrap_err().contains("already"));
+        // plate onto core works and adds HP
+        let hp_before = w.mech("a").unwrap().vessel_hp["core"];
+        w.salvage("a", plate, "core").unwrap();
+        assert_eq!(w.mech("a").unwrap().vessel_hp["core"], hp_before + 50);
     }
 
     #[test]
