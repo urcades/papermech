@@ -4,8 +4,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP, DASH_COOLDOWN_MS, DASH_IMPULSE, Fact, InputState, PART_TTL_MS, SALVAGE_RANGE, TracerView, Vec3, WEAPON_VESSEL_HP};
-use crate::parts::{ARM_SLOTS, WeaponKind};
+use crate::model::{
+    AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
+    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE, ENERGY_CAP,
+    ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE,
+    JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY,
+    SALVAGE_RANGE, TracerView, Vec3, WEAPON_VESSEL_HP,
+};
+use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
 
 const MECH_RADIUS: f64 = 1.0;
@@ -93,6 +99,13 @@ pub struct Mech {
     pub vel: Vec3,
     pub alive: bool,
     pub armor: BTreeMap<String, u32>,
+    pub vy: f64,
+    pub energy: f64,
+    pub energy_max: f64,
+    pub ammo: [Option<i64>; 2],
+    pub shield_until_ms: u64,
+    /// ms of laser charge accumulated per slot while the trigger is held
+    pub charge_ms: [f64; 2],
     input: InputState,
     dash_vel: Vec3,
     next_dash_ms: u64,
@@ -105,7 +118,13 @@ impl Mech {
     }
 
     pub fn current_speed(&self) -> f64 {
-        self.spec.chassis.speed(&self.alive_vessels())
+        (self.spec.chassis.speed(&self.alive_vessels())
+            - self.spec.power_modules as f64 * POWER_MODULE_SPEED_PENALTY)
+            .max(1.0)
+    }
+
+    pub fn shielded(&self, now_ms: u64) -> bool {
+        self.shield_until_ms > now_ms
     }
 
     pub fn dash_vel_magnitude(&self) -> f64 {
@@ -121,7 +140,7 @@ impl Mech {
     }
 
     pub fn eye(&self) -> Vec3 {
-        Vec3::new(self.pos.x, self.core_height(), self.pos.z)
+        Vec3::new(self.pos.x, self.pos.y + self.core_height(), self.pos.z)
     }
 
     /// World-space AABB for a vessel (axis-aligned; yaw is cosmetic — PS1 rules).
@@ -129,7 +148,7 @@ impl Mech {
         let h = self.core_height();
         let p = self.pos;
         let at = |dx: f64, y: f64, dz: f64, hx: f64, hy: f64, hz: f64| {
-            Aabb::centered(Vec3::new(p.x + dx, y, p.z + dz), Vec3::new(hx, hy, hz))
+            Aabb::centered(Vec3::new(p.x + dx, p.y + y, p.z + dz), Vec3::new(hx, hy, hz))
         };
         match vessel {
             "core" => at(0.0, h, 0.0, 1.0, 1.0, 1.0),
@@ -153,25 +172,29 @@ impl Mech {
 pub enum PartKind {
     Weapon(WeaponKind),
     Plate,
+    AmmoCrate,
+    Battery,
 }
 
 impl PartKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            PartKind::Weapon(WeaponKind::Mg) => "mg",
-            PartKind::Weapon(WeaponKind::Cannon) => "cannon",
-            PartKind::Weapon(WeaponKind::Rocket) => "rocket",
+            PartKind::Weapon(k) => k.as_str(),
             PartKind::Plate => "plate",
+            PartKind::AmmoCrate => "ammo",
+            PartKind::Battery => "battery",
         }
     }
 }
 
-/// One salvageable part lying in the arena.
+/// One salvageable part lying in the arena. Weapon drops carry whatever
+/// ammo their previous owner had left — looting a dry gun is a real risk.
 #[derive(Debug, Clone)]
 pub struct DroppedPart {
     pub id: u64,
     pub kind: PartKind,
     pub pos: Vec3,
+    pub ammo: Option<i64>,
     expires_ms: u64,
 }
 
@@ -242,7 +265,7 @@ impl World {
         self.dropped.iter()
     }
 
-    fn drop_part(&mut self, kind: PartKind, around: Vec3, idx: usize) {
+    fn drop_part_with_ammo(&mut self, kind: PartKind, ammo: Option<i64>, around: Vec3, idx: usize) {
         // deterministic scatter ring around the wreck
         let a = idx as f64 * 2.4;
         self.dropped.push(DroppedPart {
@@ -253,28 +276,39 @@ impl World {
                 0.0,
                 (around.z + a.sin() * 2.5).clamp(-ARENA_HALF, ARENA_HALF),
             ),
+            ammo,
             expires_ms: self.now_ms + PART_TTL_MS,
         });
         self.next_part_id += 1;
+    }
+
+    fn drop_part(&mut self, kind: PartKind, around: Vec3, idx: usize) {
+        self.drop_part_with_ammo(kind, None, around, idx);
     }
 
     /// Everything a destroyed vessel sheds: its weapon (arms) and its plates.
     fn shed_vessel(&mut self, victim: &str, vessel: &str, base_idx: &mut usize) {
         let Some(m) = self.mechs.get_mut(victim) else { return };
         let pos = m.pos;
-        let mut drops: Vec<PartKind> = Vec::new();
+        let mut drops: Vec<(PartKind, Option<i64>)> = Vec::new();
         if let Some(slot) = ARM_SLOTS.iter().position(|a| *a == vessel) {
             if let Some(kind) = m.spec.weapons[slot].take() {
-                drops.push(PartKind::Weapon(kind));
+                let ammo = m.ammo[slot].take();
+                drops.push((PartKind::Weapon(kind), ammo));
+                // supply drops ride along with the weapon class
+                match kind.class() {
+                    WeaponClass::Ballistic => drops.push((PartKind::AmmoCrate, None)),
+                    WeaponClass::Energy => drops.push((PartKind::Battery, None)),
+                }
             }
         }
         if let Some(plates) = m.armor.remove(vessel) {
             for _ in 0..plates {
-                drops.push(PartKind::Plate);
+                drops.push((PartKind::Plate, None));
             }
         }
-        for kind in drops {
-            self.drop_part(kind, pos, *base_idx);
+        for (kind, ammo) in drops {
+            self.drop_part_with_ammo(kind, ammo, pos, *base_idx);
             *base_idx += 1;
         }
     }
@@ -305,6 +339,30 @@ impl World {
                 }
                 m.vessel_hp.insert(target.to_string(), WEAPON_VESSEL_HP);
                 m.spec.weapons[slot] = Some(kind);
+                // a looted gun holds only what its last owner left in it
+                m.ammo[slot] = part.ammo.or_else(|| kind.ammo_max().map(|_| 0));
+                m.charge_ms[slot] = 0.0;
+            }
+            PartKind::AmmoCrate => {
+                let mut restored = false;
+                for slot in 0..2 {
+                    if let (Some(kind), Some(ammo)) = (m.spec.weapons[slot], m.ammo[slot].as_mut()) {
+                        if let Some(max) = kind.ammo_max() {
+                            *ammo = (*ammo + (max as f64 * AMMO_CRATE_REFILL) as i64).min(max);
+                            restored = true;
+                        }
+                    }
+                }
+                if !restored {
+                    return Err("no ballistic weapons to feed".into());
+                }
+            }
+            PartKind::Battery => {
+                if m.energy_max >= ENERGY_CAP {
+                    return Err("battery already at capacity".into());
+                }
+                m.energy_max = (m.energy_max + ENERGY_PER_MODULE).min(ENERGY_CAP);
+                m.energy = m.energy_max;
             }
             PartKind::Plate => {
                 let Some(hp) = m.vessel_hp.get_mut(target) else {
@@ -332,6 +390,11 @@ impl World {
     pub fn spawn_mech(&mut self, id: &str, name: &str, spec: MechSpec, x: f64, z: f64, yaw: f64) {
         let vessel_hp = spec.vessel_hp.clone();
         let armor = spec.armor.clone();
+        let energy_max = spec.energy_max;
+        let ammo = [
+            spec.weapons[0].and_then(|w| w.ammo_max()),
+            spec.weapons[1].and_then(|w| w.ammo_max()),
+        ];
         self.mechs.insert(
             id.to_string(),
             Mech {
@@ -345,6 +408,12 @@ impl World {
                 vel: Vec3::default(),
                 alive: true,
                 armor,
+                vy: 0.0,
+                energy: energy_max,
+                energy_max,
+                ammo,
+                shield_until_ms: 0,
+                charge_ms: [0.0, 0.0],
                 input: InputState::default(),
                 dash_vel: Vec3::default(),
                 next_dash_ms: 0,
@@ -365,6 +434,8 @@ impl World {
                 turn: input.turn.clamp(-0.5, 0.5),
                 pitch: input.pitch.clamp(-1.4, 1.4),
                 dash: input.dash,
+                jump: input.jump,
+                jet: input.jet,
                 fire: input.fire,
             };
         }
@@ -397,12 +468,25 @@ impl World {
         facts
     }
 
+    /// Highest walkable surface under (x, z): the floor, or an obstacle top
+    /// the mech is above.
+    fn ground_y(obstacles: &[Aabb], x: f64, z: f64, y: f64) -> f64 {
+        obstacles
+            .iter()
+            .filter(|o| o.contains_xz(x, z, MECH_RADIUS * 0.5) && o.max.y <= y + 0.2)
+            .map(|o| o.max.y)
+            .fold(0.0, f64::max)
+    }
+
     fn step_movement(&mut self, dt: f64, now_ms: u64) {
         let obstacles = self.obstacles.clone();
         for m in self.mechs.values_mut() {
             if !m.alive {
+                m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
                 continue;
             }
+            // shared battery regenerates constantly; drains stack on top
+            m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
             m.yaw += m.input.turn;
             m.pitch = m.input.pitch;
             let speed = m.spec.chassis.speed(&m.vessel_hp.keys().cloned().collect());
@@ -419,20 +503,45 @@ impl World {
                 m.dash_vel = dir.scale(DASH_IMPULSE);
                 m.next_dash_ms = now_ms + DASH_COOLDOWN_MS;
             }
+            // vertical: jump from the ground, jets anywhere (fuel = battery)
+            let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y);
+            let grounded = m.pos.y <= ground + 1e-6;
+            let can_jump = !matches!(m.spec.chassis, crate::parts::Chassis::Tracked);
+            if m.input.jump && grounded && can_jump {
+                m.vy = JUMP_IMPULSE;
+            }
+            if m.input.jet && m.energy > 0.0 {
+                m.vy = (m.vy + JET_ACCEL * dt).min(JET_MAX_RISE);
+                m.energy = (m.energy - JET_DRAIN * dt).max(0.0);
+            } else if !grounded {
+                m.vy -= GRAVITY * dt;
+            }
+            m.pos.y = (m.pos.y + m.vy * dt).min(CEILING);
+
             let total = m.vel.add(m.dash_vel);
             let mut nx = m.pos.x + total.x * dt;
             let mut nz = m.pos.z + total.z * dt;
             nx = nx.clamp(-ARENA_HALF, ARENA_HALF);
             nz = nz.clamp(-ARENA_HALF, ARENA_HALF);
-            // per-axis obstacle rejection (mech is a point with radius pad)
-            if obstacles.iter().any(|o| o.contains_xz(nx, m.pos.z, MECH_RADIUS)) {
+            // per-axis obstacle rejection — but only obstacles taller than
+            // the mech's feet block it; airborne mechs clear low cover
+            let blocks = |o: &Aabb, x: f64, z: f64, y: f64| {
+                o.contains_xz(x, z, MECH_RADIUS) && o.max.y > y + 0.3
+            };
+            if obstacles.iter().any(|o| blocks(o, nx, m.pos.z, m.pos.y)) {
                 nx = m.pos.x;
             }
-            if obstacles.iter().any(|o| o.contains_xz(nx, nz, MECH_RADIUS)) {
+            if obstacles.iter().any(|o| blocks(o, nx, nz, m.pos.y)) {
                 nz = m.pos.z;
             }
             m.pos.x = nx;
             m.pos.z = nz;
+            // land on whatever is now underneath
+            let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y.max(ground));
+            if m.pos.y <= ground {
+                m.pos.y = ground;
+                m.vy = 0.0;
+            }
             m.dash_vel = m.dash_vel.scale(DASH_DECAY);
             if m.dash_vel.len() < 0.1 {
                 m.dash_vel = Vec3::default();
@@ -481,21 +590,33 @@ impl World {
             for (slot, vessel) in ARM_SLOTS.iter().enumerate() {
                 let Some(kind) = weapons[slot] else { continue };
                 let stats = kind.stats();
-                let can_fire = {
-                    let m = &self.mechs[&id];
-                    fire[slot]
-                        && m.vessel_hp.contains_key(*vessel) // severed arm can't shoot
-                        && now_ms >= m.next_fire_ms[slot]
-                };
-                if !can_fire {
-                    continue;
+                let arm_alive = self.mechs[&id].vessel_hp.contains_key(*vessel);
+                if !arm_alive {
+                    continue; // severed arm can't shoot (or charge)
                 }
-                self.mechs.get_mut(&id).unwrap().next_fire_ms[slot] = now_ms + stats.refire_ms;
-                // gameplay ray casts from the eye; the tracer draws from the
-                // weapon arm's muzzle so shots visibly come from the gun
                 let muzzle = self.mechs[&id].vessel_aabb(vessel).center().add(dir.scale(1.2));
-                match stats.projectile {
-                    None => {
+
+                // ---- laser: hold to charge, release (or cap) to fire ----
+                if kind == WeaponKind::Laser {
+                    let (charging, charge) = {
+                        let m = self.mechs.get_mut(&id).unwrap();
+                        if fire[slot] && now_ms >= m.next_fire_ms[slot] && m.energy > 0.0 {
+                            let dt_ms = crate::model::TICK_MS as f64;
+                            let drain = LASER_DRAIN * dt_ms / 1000.0;
+                            m.energy = (m.energy - drain).max(0.0);
+                            m.charge_ms[slot] = (m.charge_ms[slot] + dt_ms).min(LASER_CHARGE_MAX_MS);
+                            (true, m.charge_ms[slot])
+                        } else {
+                            (false, m.charge_ms[slot])
+                        }
+                    };
+                    let release = !charging && charge > 0.0;
+                    let capped = charging && charge >= LASER_CHARGE_MAX_MS;
+                    if release || capped {
+                        let m = self.mechs.get_mut(&id).unwrap();
+                        m.charge_ms[slot] = 0.0;
+                        m.next_fire_ms[slot] = now_ms + stats.refire_ms;
+                        let damage = stats.damage + (charge / LASER_CHARGE_MAX_MS * 100.0) as i64;
                         let hit = self.raycast(eye, dir, 500.0, &id);
                         let obstacle_t = self
                             .obstacles
@@ -507,23 +628,148 @@ impl World {
                             from: muzzle,
                             to: eye.add(dir.scale(end_t)),
                             hit: hit.is_some(),
+                            kind: "laser".to_string(),
                         });
                         if let Some((_, victim, vessel_hit)) = hit {
+                            hits.push((id.clone(), victim, vessel_hit, damage));
+                        }
+                    }
+                    continue;
+                }
+
+                let gated = !fire[slot] || now_ms < self.mechs[&id].next_fire_ms[slot];
+                if gated {
+                    continue;
+                }
+
+                // ---- energy weapons pay the battery, ballistic pay ammo ----
+                match kind.class() {
+                    WeaponClass::Energy => {
+                        let need = match kind {
+                            WeaponKind::Blade => BLADE_COST,
+                            WeaponKind::Aegis => AEGIS_COST,
+                            _ => 0.0,
+                        };
+                        let m = self.mechs.get_mut(&id).unwrap();
+                        if m.energy < need {
+                            continue; // battery too low
+                        }
+                        m.energy -= need;
+                    }
+                    WeaponClass::Ballistic => {
+                        let shots: i64 = if kind == WeaponKind::Burst { 3 } else { 1 };
+                        let m = self.mechs.get_mut(&id).unwrap();
+                        let Some(ammo) = m.ammo[slot].as_mut() else { continue };
+                        if *ammo < shots {
+                            continue; // dry click
+                        }
+                        *ammo -= shots;
+                    }
+                }
+                self.mechs.get_mut(&id).unwrap().next_fire_ms[slot] = now_ms + stats.refire_ms;
+
+                match kind {
+                    // ---- melee arc: hits every mech in range within the cone ----
+                    WeaponKind::Blade => {
+                        let (my_pos, yaw) = {
+                            let m = &self.mechs[&id];
+                            (m.pos, m.yaw)
+                        };
+                        let mut slashes: Vec<(String, String)> = Vec::new();
+                        for other in self.mechs.values() {
+                            if other.id == id || !other.alive {
+                                continue;
+                            }
+                            let dx = other.pos.x - my_pos.x;
+                            let dz = other.pos.z - my_pos.z;
+                            let dist = (dx * dx + dz * dz).sqrt();
+                            if dist > BLADE_RANGE || (other.pos.y - my_pos.y).abs() > 4.0 {
+                                continue;
+                            }
+                            let bearing = dx.atan2(dz);
+                            let off = (bearing - yaw).sin().atan2((bearing - yaw).cos()).abs();
+                            if off > BLADE_ARC_DEG.to_radians() {
+                                continue;
+                            }
+                            // strike the nearest vessel to the blade
+                            if let Some(vessel_hit) = other
+                                .vessel_hp
+                                .keys()
+                                .min_by(|a, b| {
+                                    let da = other.vessel_aabb(a).center().dist(eye);
+                                    let db = other.vessel_aabb(b).center().dist(eye);
+                                    da.partial_cmp(&db).unwrap()
+                                })
+                                .cloned()
+                            {
+                                slashes.push((other.id.clone(), vessel_hit));
+                            }
+                        }
+                        // the swing itself is always visible
+                        self.tracers.push(TracerView {
+                            from: muzzle,
+                            to: eye.add(Self::aim_dir(yaw, 0.0).scale(BLADE_RANGE)),
+                            hit: !slashes.is_empty(),
+                            kind: "blade".to_string(),
+                        });
+                        for (victim, vessel_hit) in slashes {
                             hits.push((id.clone(), victim, vessel_hit, stats.damage));
                         }
                     }
-                    Some(p) => {
-                        // rockets fly true to the crosshair: spawn on the eye
-                        // ray (nudged forward), not at the arm offset
-                        self.projectiles.push(Projectile {
-                            owner: id.clone(),
-                            pos: eye.add(dir.scale(1.5)),
-                            vel: dir.scale(p.speed),
-                            damage: stats.damage,
-                            splash_radius: p.splash_radius,
-                            splash_damage: p.splash_damage,
-                        });
+                    // ---- personal bubble: no damage, just immunity ----
+                    WeaponKind::Aegis => {
+                        self.mechs.get_mut(&id).unwrap().shield_until_ms = now_ms + AEGIS_MS;
                     }
+                    // ---- 3-slug burst with deterministic spread ----
+                    WeaponKind::Burst => {
+                        let p = stats.projectile.unwrap();
+                        for i in 0..3 {
+                            let spread = (i as f64 - 1.0) * 0.03;
+                            let sdir = Self::aim_dir(
+                                self.mechs[&id].yaw + spread,
+                                self.mechs[&id].pitch,
+                            );
+                            self.projectiles.push(Projectile {
+                                owner: id.clone(),
+                                pos: eye.add(sdir.scale(1.5)),
+                                vel: sdir.scale(p.speed),
+                                damage: stats.damage,
+                                splash_radius: p.splash_radius,
+                                splash_damage: p.splash_damage,
+                            });
+                        }
+                    }
+                    _ => match stats.projectile {
+                        None => {
+                            let hit = self.raycast(eye, dir, 500.0, &id);
+                            let obstacle_t = self
+                                .obstacles
+                                .iter()
+                                .filter_map(|o| o.ray_hit(eye, dir, 500.0))
+                                .fold(f64::INFINITY, f64::min);
+                            let end_t =
+                                hit.as_ref().map(|(t, _, _)| *t).unwrap_or(obstacle_t.min(500.0));
+                            self.tracers.push(TracerView {
+                                from: muzzle,
+                                to: eye.add(dir.scale(end_t)),
+                                hit: hit.is_some(),
+                                kind: "shot".to_string(),
+                            });
+                            if let Some((_, victim, vessel_hit)) = hit {
+                                hits.push((id.clone(), victim, vessel_hit, stats.damage));
+                            }
+                        }
+                        Some(p) => {
+                            self.projectiles.push(Projectile {
+                                owner: id.clone(),
+                                pos: eye.add(dir.scale(1.5)),
+                                vel: dir.scale(p.speed),
+                                damage: stats.damage,
+                                splash_radius: p.splash_radius,
+                                splash_damage: p.splash_damage,
+                            });
+                        }
+                    },
                 }
             }
         }
@@ -578,6 +824,9 @@ impl World {
         direct_vessel: &str,
         hits: &mut Vec<(String, String, String, i64)>,
     ) {
+        if p.splash_damage <= 0 || p.splash_radius <= 0.0 {
+            return;
+        }
         for m in self.mechs.values() {
             if !m.alive {
                 continue;
@@ -601,7 +850,7 @@ impl World {
     ) {
         for (shooter, victim, vessel, amount) in hits {
             let Some(m) = self.mechs.get_mut(&victim) else { continue };
-            if !m.alive {
+            if !m.alive || m.shielded(now_ms) {
                 continue;
             }
             let Some(hp) = m.vessel_hp.get_mut(&vessel) else { continue };
@@ -904,14 +1153,15 @@ mod tests {
     fn salvage_regrows_a_severed_arm_and_it_fires_again() {
         let mut w = world();
         spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
-        // drop a cannon next to a by hand
-        w.drop_part(PartKind::Weapon(WeaponKind::Cannon), Vec3::new(1.0, 0.0, 1.0), 0);
+        // drop a loaded cannon next to a by hand (10 shells left in it)
+        w.drop_part_with_ammo(PartKind::Weapon(WeaponKind::Cannon), Some(10), Vec3::new(1.0, 0.0, 1.0), 0);
         let part_id = w.dropped_parts().next().unwrap().id;
         // arm-r is empty (never built): salvage onto it
         let fact = w.salvage("a", part_id, "arm-r").unwrap();
         assert!(matches!(fact, crate::model::Fact::Salvaged { ref vessel, .. } if vessel == "arm-r"));
         let m = w.mech("a").unwrap();
         assert_eq!(m.spec.weapons[1], Some(WeaponKind::Cannon));
+        assert_eq!(m.ammo[1], Some(10), "looted gun keeps its previous ammo");
         assert!(m.vessel_hp.contains_key("arm-r"));
         assert_eq!(w.dropped_parts().count(), 0);
         // and it actually fires from slot 1
@@ -941,6 +1191,201 @@ mod tests {
         let hp_before = w.mech("a").unwrap().vessel_hp["core"];
         w.salvage("a", plate, "core").unwrap();
         assert_eq!(w.mech("a").unwrap().vessel_hp["core"], hp_before + 50);
+    }
+
+    fn body_w(w0: &str) -> serde_json::Value {
+        crate::parts::tests::body("biped", &[w0], &[])
+    }
+
+    fn spawn_w(w: &mut World, id: &str, w0: &str, pos: (f64, f64)) {
+        let spec = crate::parts::derive_spec(&body_w(w0)).unwrap();
+        w.spawn_mech(id, id, spec, pos.0, pos.1, 0.0);
+    }
+
+    #[test]
+    fn jump_rises_and_gravity_lands() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut inp = input(0.0, 0.0);
+        inp.jump = true;
+        tick(&mut w, "a", inp);
+        assert!(w.mech("a").unwrap().pos.y > 0.0);
+        // release jump; fall back to the floor
+        for _ in 0..40 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert_eq!(w.mech("a").unwrap().pos.y, 0.0);
+    }
+
+    #[test]
+    fn jets_drain_the_shared_battery_and_lift() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let e0 = w.mech("a").unwrap().energy;
+        let mut inp = input(0.0, 0.0);
+        inp.jet = true;
+        for _ in 0..20 {
+            tick(&mut w, "a", inp);
+        }
+        let m = w.mech("a").unwrap();
+        assert!(m.pos.y > 2.0, "jets should lift, y = {}", m.pos.y);
+        assert!(m.energy < e0, "battery should drain");
+        // grounded idle: battery regenerates
+        let e1 = m.energy;
+        for _ in 0..40 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().energy > e1);
+    }
+
+    #[test]
+    fn airborne_mechs_clear_low_cover() {
+        let mut w = World::new(vec![Aabb {
+            min: Vec3 { x: -2.0, y: 0.0, z: 2.0 },
+            max: Vec3 { x: 2.0, y: 2.0, z: 4.0 }, // low block
+        }]);
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut inp = input(1.0, 0.0);
+        inp.jet = true;
+        for _ in 0..30 {
+            tick(&mut w, "a", inp);
+        }
+        assert!(w.mech("a").unwrap().pos.z > 4.0, "should fly over, z = {}", w.mech("a").unwrap().pos.z);
+    }
+
+    #[test]
+    fn ammo_depletes_and_dry_guns_click() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "cannon", (0.0, 0.0)); // firing into empty air
+        // cannon: 30 rounds
+        for _ in 0..40 {
+            let mut inp = input(0.0, 0.0);
+            inp.fire = [true, false];
+            w.set_input("a", inp);
+            w.step(w.now_ms + 1300);
+        }
+        assert_eq!(w.mech("a").unwrap().ammo[0], Some(0));
+        // dry trigger pull: no tracer, ammo stays at zero
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        w.set_input("a", inp);
+        w.step(w.now_ms + 1300);
+        assert!(w.take_tracers().is_empty(), "dry click must not fire");
+        assert_eq!(w.mech("a").unwrap().ammo[0], Some(0));
+    }
+
+    #[test]
+    fn burst_spawns_three_slugs_costing_three_ammo() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "burst", (0.0, 0.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        tick(&mut w, "a", inp);
+        assert_eq!(w.projectile_count(), 3);
+        assert_eq!(w.mech("a").unwrap().ammo[0], Some(120 - 3));
+    }
+
+    #[test]
+    fn blade_slashes_the_front_arc_only() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "blade", (0.0, 0.0));
+        spawn(&mut w, "b", "tracked", &[], (0.0, 3.0));  // in front (yaw 0 -> +z)
+        spawn(&mut w, "c", "tracked", &[], (0.0, -3.0)); // behind
+        let e0 = w.mech("a").unwrap().energy;
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        let facts = tick(&mut w, "a", inp);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, amount: 80, .. } if victim == "b")),
+            "{facts:?}"
+        );
+        assert!(!facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, .. } if victim == "c")));
+        assert!(w.mech("a").unwrap().energy < e0);
+    }
+
+    #[test]
+    fn laser_charges_while_held_and_fires_on_release() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "laser", (0.0, 0.0));
+        spawn(&mut w, "b", "tracked", &[], (0.0, 20.0));
+        // hold for 1s (20 ticks)
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        for _ in 0..20 {
+            w.set_input("a", inp);
+            let f = w.step(w.now_ms + 50);
+            assert!(f.is_empty(), "must not fire while charging");
+        }
+        assert!(w.mech("a").unwrap().charge_ms[0] >= 900.0);
+        // release
+        let facts = tick(&mut w, "a", input(0.0, 0.0));
+        let dmg = facts.iter().find_map(|f| match f {
+            crate::model::Fact::Damage { amount, .. } => Some(*amount),
+            _ => None,
+        });
+        let dmg = dmg.expect("release fires");
+        assert!(dmg > 70 && dmg <= 120, "charge-scaled damage, got {dmg}");
+        assert_eq!(w.mech("a").unwrap().charge_ms[0], 0.0);
+    }
+
+    #[test]
+    fn aegis_bubble_nullifies_damage() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "cannon", (0.0, 0.0));
+        spawn_w(&mut w, "b", "aegis", (0.0, 20.0));
+        // b deploys the bubble
+        let mut binp = input(0.0, 0.0);
+        binp.fire = [true, false];
+        w.set_input("b", binp);
+        w.step(w.now_ms + 50);
+        assert!(w.mech("b").unwrap().shielded(w.now_ms));
+        // a shoots into the bubble: nothing lands
+        let hp = w.mech("b").unwrap().vessel_hp["core"];
+        let mut ainp = input(0.0, 0.0);
+        ainp.fire = [true, false];
+        w.set_input("a", ainp);
+        let facts = w.step(w.now_ms + 50);
+        assert_eq!(w.mech("b").unwrap().vessel_hp["core"], hp);
+        assert!(!facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { .. })));
+    }
+
+    #[test]
+    fn wrecks_shed_supplies_and_crates_feed_guns() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "cannon", (0.6, 0.0));
+        spawn_w(&mut w, "b", "laser", (0.0, 20.0));
+        // kill b
+        for _ in 0..12 {
+            let mut inp = input(0.0, 0.0);
+            inp.fire = [true, false];
+            w.set_input("a", inp);
+            if w.step(w.now_ms + 1300).iter().any(|f| matches!(f, crate::model::Fact::Kill { .. })) {
+                break;
+            }
+        }
+        // b's wreck: laser (energy) -> weapon + battery pack
+        assert!(w.dropped_parts().any(|p| p.kind == PartKind::Battery));
+        // spend a's ammo, then feed it a crate
+        w.drop_part(PartKind::AmmoCrate, Vec3::new(1.0, 0.0, 1.0), 9);
+        let crate_id = w.dropped_parts().find(|p| p.kind == PartKind::AmmoCrate && p.pos.x.abs() < 5.0).unwrap().id;
+        {
+            let m = w.mechs.get_mut("a").unwrap();
+            *m.ammo[0].as_mut().unwrap() = 1;
+        }
+        w.salvage("a", crate_id, "use").unwrap();
+        assert_eq!(w.mech("a").unwrap().ammo[0], Some(1 + (30.0f64 * 0.4) as i64));
+    }
+
+    #[test]
+    fn battery_pack_extends_max_energy() {
+        let mut w = world();
+        spawn_w(&mut w, "a", "cannon", (0.0, 0.0));
+        w.drop_part(PartKind::Battery, Vec3::new(1.0, 0.0, 1.0), 0);
+        let id = w.dropped_parts().next().unwrap().id;
+        w.salvage("a", id, "core").unwrap();
+        let m = w.mech("a").unwrap();
+        assert_eq!(m.energy_max, 150.0);
+        assert_eq!(m.energy, 150.0);
     }
 
     #[test]

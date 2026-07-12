@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, WEAPON_VESSEL_HP};
+use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, ENERGY_BASE, ENERGY_CAP, ENERGY_PER_MODULE, POWER_MODULE_COST, WEAPON_VESSEL_HP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chassis {
@@ -86,6 +86,19 @@ pub enum WeaponKind {
     Mg,
     Cannon,
     Rocket,
+    Blade,
+    Burst,
+    Laser,
+    Smg,
+    Aegis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponClass {
+    /// Consumes ammo; dry weapons click.
+    Ballistic,
+    /// Draws the shared battery.
+    Energy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -108,7 +121,25 @@ impl WeaponKind {
             "mg" => Some(WeaponKind::Mg),
             "cannon" => Some(WeaponKind::Cannon),
             "rocket" => Some(WeaponKind::Rocket),
+            "blade" => Some(WeaponKind::Blade),
+            "burst" => Some(WeaponKind::Burst),
+            "laser" => Some(WeaponKind::Laser),
+            "smg" => Some(WeaponKind::Smg),
+            "aegis" => Some(WeaponKind::Aegis),
             _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WeaponKind::Mg => "mg",
+            WeaponKind::Cannon => "cannon",
+            WeaponKind::Rocket => "rocket",
+            WeaponKind::Blade => "blade",
+            WeaponKind::Burst => "burst",
+            WeaponKind::Laser => "laser",
+            WeaponKind::Smg => "smg",
+            WeaponKind::Aegis => "aegis",
         }
     }
 
@@ -117,6 +148,30 @@ impl WeaponKind {
             WeaponKind::Mg => 150,
             WeaponKind::Cannon => 250,
             WeaponKind::Rocket => 300,
+            WeaponKind::Blade => 200,
+            WeaponKind::Burst => 200,
+            WeaponKind::Laser => 350,
+            WeaponKind::Smg => 150,
+            WeaponKind::Aegis => 300,
+        }
+    }
+
+    pub fn class(&self) -> WeaponClass {
+        match self {
+            WeaponKind::Blade | WeaponKind::Laser | WeaponKind::Aegis => WeaponClass::Energy,
+            _ => WeaponClass::Ballistic,
+        }
+    }
+
+    /// Magazine size for ballistic weapons; None for energy weapons.
+    pub fn ammo_max(&self) -> Option<i64> {
+        match self {
+            WeaponKind::Mg => Some(300),
+            WeaponKind::Smg => Some(400),
+            WeaponKind::Burst => Some(120),
+            WeaponKind::Cannon => Some(30),
+            WeaponKind::Rocket => Some(12),
+            _ => None,
         }
     }
 
@@ -129,6 +184,17 @@ impl WeaponKind {
                 refire_ms: 1500,
                 projectile: Some(ProjectileStats { speed: 30.0, splash_radius: 6.0, splash_damage: 25 }),
             },
+            WeaponKind::Blade => WeaponStats { damage: 80, refire_ms: 800, projectile: None },
+            // burst: 3 slugs per trigger pull, each a real projectile
+            WeaponKind::Burst => WeaponStats {
+                damage: 6,
+                refire_ms: 500,
+                projectile: Some(ProjectileStats { speed: 60.0, splash_radius: 0.0, splash_damage: 0 }),
+            },
+            // laser damage is charge-scaled in the sim; this is the floor
+            WeaponKind::Laser => WeaponStats { damage: 20, refire_ms: 500, projectile: None },
+            WeaponKind::Smg => WeaponStats { damage: 4, refire_ms: 60, projectile: None },
+            WeaponKind::Aegis => WeaponStats { damage: 0, refire_ms: 6000, projectile: None },
         }
     }
 }
@@ -145,6 +211,10 @@ pub struct MechSpec {
     pub weapons: [Option<WeaponKind>; 2],
     /// Armor plates per vessel — tracked so destroyed vessels drop them.
     pub armor: BTreeMap<String, u32>,
+    /// Battery capacity from base + power/battery modules in the core.
+    pub energy_max: f64,
+    /// Garage power modules slow the mech down (they are heavy).
+    pub power_modules: u32,
 }
 
 pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
@@ -171,6 +241,8 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
     let mut vessel_hp: BTreeMap<String, i64> = BTreeMap::new();
     let mut weapons: [Option<WeaponKind>; 2] = [None, None];
     let mut armor_map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut power_modules: u32 = 0;
+    let mut battery_modules: u32 = 0;
     let mut cost = chassis.cost();
 
     for (name, vessel) in vessels {
@@ -193,6 +265,11 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
         if let Some(contains) = vessel.get("contains").and_then(|c| c.as_array()) {
             for el in contains {
                 match el.get("kind").and_then(|k| k.as_str()) {
+                    Some("module") => match el.get("type").and_then(|t| t.as_str()) {
+                        Some("power") => power_modules += 1,
+                        Some("battery") => battery_modules += 1,
+                        _ => {}
+                    },
                     Some("armor") => armor += 1,
                     Some("weapon") => {
                         let kind = el
@@ -225,11 +302,17 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
         }
     }
 
+    if power_modules > 2 {
+        return Err("more than 2 power modules".to_string());
+    }
+    cost += power_modules as i64 * POWER_MODULE_COST;
     if cost > BUDGET {
         return Err(format!("build costs {cost}, budget is {BUDGET}"));
     }
+    let energy_max =
+        (ENERGY_BASE + (power_modules + battery_modules) as f64 * ENERGY_PER_MODULE).min(ENERGY_CAP);
 
-    Ok(MechSpec { chassis, cost, vessel_hp, weapons, armor: armor_map })
+    Ok(MechSpec { chassis, cost, vessel_hp, weapons, armor: armor_map, energy_max, power_modules })
 }
 
 #[cfg(test)]

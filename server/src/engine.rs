@@ -280,6 +280,12 @@ impl Engine {
                     parts: m.vessel_hp.clone(),
                     alive: m.alive,
                     chassis: m.spec.chassis.name().to_string(),
+                    energy: m.energy,
+                    energy_max: m.energy_max,
+                    ammo: m.ammo,
+                    shielded: m.shielded(self.world.now_ms),
+                    charge: (m.charge_ms[0].max(m.charge_ms[1]) / crate::model::LASER_CHARGE_MAX_MS)
+                        .clamp(0.0, 1.0),
                 })
                 .collect(),
             projectiles: self

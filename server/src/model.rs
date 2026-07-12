@@ -20,6 +20,29 @@ pub const DASH_COOLDOWN_MS: u64 = 2000;
 pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
 pub const PART_TTL_MS: u64 = 120_000;
 
+// One shared battery (AC6-style stamina): everything drains it, it always
+// regenerates. Tuned so pure boosting nets ~5s of thrust at base capacity.
+pub const ENERGY_BASE: f64 = 100.0;
+pub const ENERGY_CAP: f64 = 300.0;
+pub const ENERGY_REGEN: f64 = 12.0; // per second
+pub const ENERGY_PER_MODULE: f64 = 50.0;
+pub const POWER_MODULE_COST: i64 = 100;
+pub const POWER_MODULE_SPEED_PENALTY: f64 = 0.5;
+pub const JET_DRAIN: f64 = 32.0; // per second
+pub const JET_ACCEL: f64 = 40.0;
+pub const JET_MAX_RISE: f64 = 8.0;
+pub const JUMP_IMPULSE: f64 = 10.0;
+pub const GRAVITY: f64 = 25.0;
+pub const CEILING: f64 = 40.0;
+pub const BLADE_COST: f64 = 15.0;
+pub const BLADE_RANGE: f64 = 4.5;
+pub const BLADE_ARC_DEG: f64 = 60.0;
+pub const LASER_DRAIN: f64 = 25.0; // per second of charge
+pub const LASER_CHARGE_MAX_MS: f64 = 1500.0;
+pub const AEGIS_COST: f64 = 40.0;
+pub const AEGIS_MS: u64 = 2500;
+pub const AMMO_CRATE_REFILL: f64 = 0.4; // fraction of max restored
+
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding
 /// (postcard) cannot represent internally-tagged enums. On the JSON wire a
@@ -56,6 +79,10 @@ pub struct InputState {
     pub turn: f64,
     pub pitch: f64,
     pub dash: bool,
+    #[serde(default)]
+    pub jump: bool,
+    #[serde(default)]
+    pub jet: bool,
     pub fire: [bool; 2],
 }
 
@@ -101,6 +128,11 @@ pub struct MechView {
     pub parts: BTreeMap<String, i64>,
     pub alive: bool,
     pub chassis: String,
+    pub energy: f64,
+    pub energy_max: f64,
+    pub ammo: [Option<i64>; 2],
+    pub shielded: bool,
+    pub charge: f64, // 0..1 while a laser is charging (for beam visuals)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +154,7 @@ pub struct TracerView {
     pub from: Vec3,
     pub to: Vec3,
     pub hit: bool,
+    pub kind: String, // "shot" | "laser" | "blade"
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
