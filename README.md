@@ -175,6 +175,13 @@ embed the same way and return the top 8 nearest lines with timestamps and
 scores, targeted to the asking connection only. The index is in-memory for
 the server's lifetime, re-seeded from the durable fold fact log on restart.
 See `server/src/sensor.rs`.
+**Death report + killcam scrubber (paperfold as a value):** every patch a
+life produces is retained; on death the whole list is folded into ONE net
+patch with paperfold `composePatches` and summarized on the garage screen
+("lost: arm-l (cannon)", "grafted: mg onto arm-l (salvage)", "status:
+DESTROYED"). A scrubber replays the life with `applyPatch` — drag it to
+watch your paperdoll diagram lose and regrow parts step by step, each step
+captioned from its patch. Change itself, shown to the player as data.
 
 ## Tests
 

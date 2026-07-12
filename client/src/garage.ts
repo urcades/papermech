@@ -18,8 +18,10 @@ import {
   type WeaponKind,
 } from "./mech";
 import { MechPreview } from "./preview";
+import { bodyDiagramSvg } from "./diagram";
 import { isDeployable } from "./profiles";
 import { BUDGET } from "./protocol";
+import { lifeReport, lifeStates, stepCaption, type LastLife } from "./report";
 
 type CareerRow = { name: string; kills: number; deaths: number; damage_dealt: number; parts_lost: number };
 
@@ -34,6 +36,7 @@ export class Garage {
   private cfg: GarageConfig = { chassis: "biped", weapons: ["cannon", null], armor: {}, modules: 0 };
   private preview = new MechPreview();
   private career: CareerRow[] | null = null;
+  private lastLife: LastLife | null = null;
   onDeploy: (body: Body, cfg: GarageConfig) => void = () => {};
 
   constructor(root: HTMLElement) {
@@ -81,6 +84,37 @@ export class Garage {
     return this.cfg;
   }
 
+  /** The just-ended life's initial body + patch history; null clears it. */
+  setLastLife(life: LastLife | null): void {
+    this.lastLife = life;
+  }
+
+  /** DEATH REPORT + KILLCAM SCRUBBER: the composed life shown as a value. */
+  private lastLifeSection(): string {
+    if (!this.lastLife) return "";
+    try {
+      const lines = lifeReport(this.lastLife.initial, this.lastLife.history);
+      const states = lifeStates(this.lastLife.initial, this.lastLife.history);
+      const last = states.length - 1;
+      return `
+        <div class="lastlife">
+          <h2>last life — death report</h2>
+          <div class="lastlife-lines">${lines.map((l) => `<div>${l}</div>`).join("")}</div>
+          <div class="lastlife-cam" id="killcam-svg">${bodyDiagramSvg(states[last])}</div>
+          <input type="range" id="killcam-scrub" min="0" max="${last}" step="1" value="${last}" />
+          <p class="lastlife-caption" id="killcam-caption">${this.killcamCaption(last)}</p>
+        </div>`;
+    } catch {
+      return ""; // a broken report must never block redeploying
+    }
+  }
+
+  private killcamCaption(step: number): string {
+    if (!this.lastLife) return "";
+    if (step === 0) return `step 0/${this.lastLife.history.length} — deployed`;
+    return `step ${step}/${this.lastLife.history.length} — ${stepCaption(this.lastLife.history[step - 1])}`;
+  }
+
   private render(note = ""): void {
     const cost = buildCost(this.cfg);
     const body = buildMech(this.cfg);
@@ -116,6 +150,7 @@ export class Garage {
       <div class="garage-panel">
         <h1>GARAGE</h1>
         ${note ? `<p class="note">${note}</p>` : ""}
+        ${this.lastLifeSection()}
         <div id="preview"></div>
         <h2>chassis</h2><div class="row">${chassisButtons}</div>
         <h2>weapon · left arm</h2><div class="row">${weaponRow(0)}</div>
@@ -159,8 +194,22 @@ export class Garage {
         this.render();
       };
     });
+    const scrub = this.root.querySelector<HTMLInputElement>("#killcam-scrub");
+    if (scrub && this.lastLife) {
+      const states = lifeStates(this.lastLife.initial, this.lastLife.history);
+      const svgHost = this.root.querySelector("#killcam-svg")!;
+      const caption = this.root.querySelector("#killcam-caption")!;
+      scrub.oninput = () => {
+        const i = Number(scrub.value);
+        svgHost.innerHTML = bodyDiagramSvg(states[i]);
+        caption.textContent = this.killcamCaption(i);
+      };
+    }
     const deploy = this.root.querySelector<HTMLButtonElement>("#deploy")!;
-    deploy.onclick = () => this.onDeploy(buildMech(this.cfg), this.cfg);
+    deploy.onclick = () => {
+      this.lastLife = null; // the report served its purpose
+      this.onDeploy(buildMech(this.cfg), this.cfg);
+    };
     // the preview canvas survives re-renders; re-attach and show this build
     this.root.querySelector("#preview")!.appendChild(this.preview.canvas);
     this.preview.setBody(body, this.cfg.chassis);
