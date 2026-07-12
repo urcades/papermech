@@ -53,6 +53,14 @@ pub const AEGIS_COST: f64 = 40.0;
 pub const AEGIS_MS: u64 = 2500;
 pub const AMMO_CRATE_REFILL: f64 = 0.4; // fraction of max restored
 
+// Destructible terrain: lower/mid buildings and catwalks voxelize at ~2u
+// resolution; each voxel is a 60 HP obstacle cell. Structures whose
+// half-height exceeds DESTRUCTIBLE_MAX_HY stay static AABBs (perf +
+// gameplay anchors).
+pub const VOXEL_SIZE: f64 = 2.0;
+pub const VOXEL_HP: i64 = 60;
+pub const DESTRUCTIBLE_MAX_HY: f64 = 9.0;
+
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding
 /// (postcard) cannot represent internally-tagged enums. On the JSON wire a
@@ -66,6 +74,7 @@ pub enum Fact {
     Spawn { event_id: u64, player: String, at_ms: u64 },
     Despawn { event_id: u64, player: String, at_ms: u64 },
     Salvaged { event_id: u64, player: String, part_id: u64, kind: String, vessel: String, at_ms: u64 },
+    TerrainDestroyed { event_id: u64, structure: String, voxel: String, by: String, at_ms: u64 },
 }
 
 impl Fact {
@@ -76,7 +85,8 @@ impl Fact {
             | Fact::Kill { event_id, .. }
             | Fact::Spawn { event_id, .. }
             | Fact::Despawn { event_id, .. }
-            | Fact::Salvaged { event_id, .. } => *event_id,
+            | Fact::Salvaged { event_id, .. }
+            | Fact::TerrainDestroyed { event_id, .. } => *event_id,
         }
     }
 }
@@ -192,10 +202,23 @@ pub struct ScoreRow {
     pub parts_lost: i64,
 }
 
+/// One destructible structure's wire summary: which grid it is (dims are
+/// derivable from the shared CITY table, but shipped anyway so clients
+/// never have to trust their mirror of the layout) and which voxels are
+/// already gone. Sent once per connection on welcome; TerrainDestroyed
+/// facts keep clients in sync afterwards.
+#[derive(Debug, Clone, Serialize)]
+pub struct TerrainStructView {
+    pub id: String,
+    pub dims: [usize; 3],
+    pub missing: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
     Welcome { player_id: String },
+    Terrain { structures: Vec<TerrainStructView> },
     Snapshot(Snapshot),
     Event { facts: Vec<Fact> },
     Gamestate(GameStateView),
@@ -214,6 +237,7 @@ mod tests {
             Fact::Kill { event_id: 3, killer: "a".into(), victim: "b".into(), at_ms: 30 },
             Fact::Spawn { event_id: 4, player: "a".into(), at_ms: 40 },
             Fact::Despawn { event_id: 5, player: "a".into(), at_ms: 50 },
+            Fact::TerrainDestroyed { event_id: 6, structure: "bldg-2".into(), voxel: "vx-1-0-3".into(), by: "a".into(), at_ms: 60 },
         ];
         for f in facts {
             let json = serde_json::to_string(&f).unwrap();

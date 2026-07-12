@@ -13,7 +13,7 @@ use fold::stream::Stream;
 
 use crate::model::*;
 use crate::parts::derive_spec;
-use crate::sim::{World, arena_obstacles};
+use crate::sim::{VoxelStructure, World, split_city};
 
 // ---- fold pipeline ---------------------------------------------------------
 
@@ -110,13 +110,18 @@ const SPAWN_POINTS: [(f64, f64, f64); 4] = [
 
 impl Engine {
     pub fn new(db_path: &Path) -> Engine {
-        Engine::with_obstacles(db_path, arena_obstacles())
+        let (obstacles, structures) = split_city();
+        Engine::with_world(db_path, World::with_structures(obstacles, structures))
     }
 
     pub fn with_obstacles(db_path: &Path, obstacles: Vec<crate::sim::Aabb>) -> Engine {
+        Engine::with_world(db_path, World::new(obstacles))
+    }
+
+    fn with_world(db_path: &Path, world: World) -> Engine {
         let st = Stream::new(db_path, pipeline());
         let next_event_id = st.rtx(|(total, ..)| total.get()) as u64 + 1_000_000;
-        Engine { st, world: World::new(obstacles), players: Vec::new(), next_event_id }
+        Engine { st, world, players: Vec::new(), next_event_id }
     }
 
     fn fact_id(&mut self) -> u64 {
@@ -171,6 +176,7 @@ impl Engine {
         self.st.wtx(|tx| tx.insert(&fact));
         vec![
             Outbound::To(conn_id, ServerMsg::Welcome { player_id: slot }),
+            Outbound::To(conn_id, self.terrain_msg()),
             Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
             Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
         ]
@@ -243,7 +249,8 @@ impl Engine {
                 | Fact::Kill { event_id, .. }
                 | Fact::Spawn { event_id, .. }
                 | Fact::Despawn { event_id, .. }
-                | Fact::Salvaged { event_id, .. } => *event_id = id,
+                | Fact::Salvaged { event_id, .. }
+                | Fact::TerrainDestroyed { event_id, .. } => *event_id = id,
             }
         }
         let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
@@ -257,6 +264,23 @@ impl Engine {
             out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
         }
         out
+    }
+
+    /// Initial voxel state for a joining client: structure ids + dims +
+    /// missing-voxel lists. TerrainDestroyed facts keep it in sync after.
+    pub fn terrain_msg(&self) -> ServerMsg {
+        ServerMsg::Terrain {
+            structures: self
+                .world
+                .structures()
+                .iter()
+                .map(|s: &VoxelStructure| TerrainStructView {
+                    id: s.id.clone(),
+                    dims: s.dims,
+                    missing: s.missing(),
+                })
+                .collect(),
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -408,6 +432,22 @@ mod tests {
             e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: i + 2, input: aim } });
         }
         assert!(killed, "p1 never killed p2: {:?}", e.gamestate());
+    }
+
+    #[test]
+    fn join_receives_terrain_summary_once() {
+        let path = std::env::temp_dir().join("papermech-test-terrain.db");
+        let _ = std::fs::remove_dir_all(&path);
+        let mut e = Engine::new(&path); // full city: static towers + voxel structures
+        let out = join(&mut e, 1, "alice");
+        let terrain = out.iter().find_map(|o| match o {
+            Outbound::To(1, ServerMsg::Terrain { structures }) => Some(structures),
+            _ => None,
+        });
+        let structures = terrain.expect("welcome must carry the terrain summary");
+        assert!(!structures.is_empty());
+        assert!(structures.iter().all(|s| s.missing.is_empty()), "fresh arena has no holes");
+        assert!(structures.iter().any(|s| s.id.starts_with("bldg-")));
     }
 
     #[test]

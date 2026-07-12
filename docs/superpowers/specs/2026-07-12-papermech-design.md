@@ -153,3 +153,43 @@ equipping happens in the Tab menu.
   from paperdoll's own `deriveLayout` — vessels at derived positions, port
   connections as lines, per-vessel HP and contained elements. Right:
   salvage-in-range list with legal equip targets.
+
+## Addendum (2026-07-12): Destructible voxel terrain
+
+Approved scope: a subset of the city is destructible, riding the same
+server-counts → paperfold-reifies → papermold-judges relay as mech damage.
+
+- **Which structures:** every CITY entry with half-height `hy <= 9` (14
+  lower/mid buildings plus the three catwalks) voxelizes; the tall towers
+  stay static AABBs (perf + gameplay anchors). The predicate is shared, so
+  both sides derive the split from the one authored CITY table — structure
+  ids are `bldg-{index into CITY}`.
+- **Voxel grid (server `sim.rs`):** per-axis cell count `ceil(extent / 2u)`
+  (min 1), cell size `extent / count`; each voxel carries 60 HP. Voxel ids
+  are `vx-{i}-{j}-{k}` from grid coords. Hitscan, lasers and rocket direct
+  hits deal full weapon damage to the struck voxel; rocket splash deals
+  splash damage to every live voxel within the blast radius (structure
+  bounds rejected first; rays likewise test a structure's voxels only after
+  a cheap bounding-AABB reject). A voxel at 0 HP is removed from movement
+  rejection, `ground_y` (destroyed catwalks drop you through), and ray
+  occlusion, and emits `TerrainDestroyed{event_id, structure, voxel, by,
+  at_ms}` — externally tagged like every fact, flowing through the same
+  fold Bag and `event` broadcast. No new fold view: scoreboard semantics
+  are unchanged.
+- **Wire protocol addition:** a new server → client message, sent once per
+  connection immediately after `welcome`:
+  `{"type":"terrain","structures":[{id, dims: [nx,ny,nz], missing: ["vx-…"]}]}`
+  — initial voxel state for late joiners; `terrain_destroyed` facts keep
+  clients in sync afterwards.
+- **Client relay (`terrain.ts`):** each destructible structure is ALSO a
+  paperdoll body — root vessel `base` plus one portless vessel per voxel (a
+  flat body is kernel-valid; tested via `parseDocument`). `TerrainMirror`
+  is the terrain sibling of `MechMirror`: `terrain_destroyed` maps to a
+  deterministic paperfold `deleteVessel` patch via `diffBodies` (apply +
+  invert round-trip tested). papermold judges a per-structure `standing`
+  profile (`atLeast n:1` over the voxel vessels); the exported
+  `state()` helper reports `intact | breached | destroyed`.
+- **Rendering:** one `THREE.InstancedMesh` per destructible structure (one
+  instance per voxel); a destroyed voxel's instance is scaled to zero and a
+  small debris explosion + smoke puff fires at the voxel center. Static
+  towers keep the original single-box rendering.

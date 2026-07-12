@@ -121,11 +121,29 @@ cap. Salvage deliberately ignores the garage budget — winning fights lets
 your mech outgrow what money can buy. The in-range/claim rules are a
 paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 
+## Destructible terrain
+
+The lower/mid buildings and all three catwalks are destructible; the
+tallest towers are permanent gameplay anchors. Destructible structures
+voxelize on a ~2u grid (60 HP per voxel). Hitscan, lasers and rockets
+(direct + splash) chew through them; a voxel at 0 HP stops blocking
+movement, ground support and rays — shoot a hole in a wall and walk
+through it, blow out a catwalk under an enemy and they fall.
+
+Terrain rides the same relay as mech damage: the server counts voxel HP
+and emits `TerrainDestroyed` facts through the fold stream; each client
+mirrors every structure as a flat paperdoll body (one vessel per voxel)
+and derives the same deterministic paperfold `deleteVessel` patch
+(`terrain.ts`); papermold judges a per-structure `standing` profile —
+"intact / breached / destroyed" are conformance flips. Joining clients
+get a one-shot `terrain` message (structure ids + dims + missing voxels)
+right after `welcome`, then stay in sync on facts alone.
+
 ## Tests
 
 ```sh
-cd server && cargo test    # 54 tests: parts, sim, engine + fold views
-npm test                   # 34 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
+npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
 ```
 
 ## Layout
@@ -135,7 +153,7 @@ npm test                   # 34 tests: garage builds, profiles, patches, mesh
 - `server/src/sim.rs` — 20 Hz world: movement, hitboxes, weapons (pure)
 - `server/src/engine.rs` — fold pipeline + orchestration (no I/O)
 - `server/src/main.rs` — axum websocket wiring only
-- `client/src/{mech,profiles,damage,mesh}.ts` — the paper\* core (all tested)
+- `client/src/{mech,profiles,damage,terrain,mesh}.ts` — the paper\* core (all tested)
 - `client/src/{garage,game,net}.ts` — DOM/three.js glue
 
 Design docs: `docs/superpowers/specs/`, implementation plan: `docs/superpowers/plans/`.

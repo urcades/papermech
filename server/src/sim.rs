@@ -6,11 +6,12 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
-    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE, ENERGY_CAP,
-    ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE,
-    INPUT_STALE_MS, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS,
-    POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS,
-    TracerView, Vec3, WEAPON_VESSEL_HP,
+    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE,
+    DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState,
+    JET_ACCEL, JET_DRAIN, JET_MAX_RISE, INPUT_STALE_MS, JET_RECOVER, JUMP_IMPULSE,
+    LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE,
+    STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE,
+    WEAPON_VESSEL_HP,
 };
 use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
@@ -220,6 +221,7 @@ pub struct World {
     mechs: BTreeMap<String, Mech>,
     projectiles: Vec<Projectile>,
     obstacles: Vec<Aabb>,
+    structures: Vec<VoxelStructure>,
     tracers: Vec<TracerView>,
     dropped: Vec<DroppedPart>,
     next_part_id: u64,
@@ -271,13 +273,181 @@ pub fn arena_obstacles() -> Vec<Aabb> {
         .collect()
 }
 
+// ---- destructible terrain ---------------------------------------------------
+
+/// A destructible structure: its footprint AABB voxelized on a regular grid.
+/// Each cell carries HP; a cell at 0 no longer blocks movement or rays. The
+/// grid is derived deterministically from the structure's AABB so clients
+/// mirror it from the same CITY tuple with no extra wire data.
+pub struct VoxelStructure {
+    pub id: String,
+    pub bounds: Aabb,
+    pub dims: [usize; 3],
+    /// per-axis cell size: extent / dims (nominally VOXEL_SIZE)
+    pub cell: Vec3,
+    /// HP per voxel, indexed i + dims[0]*(j + dims[1]*k)
+    pub hp: Vec<i64>,
+}
+
+impl VoxelStructure {
+    pub fn from_city_tuple(id: String, t: (f64, f64, f64, f64, f64, f64)) -> VoxelStructure {
+        let (x, yc, z, hx, hy, hz) = t;
+        let bounds = Aabb::centered(Vec3::new(x, yc, z), Vec3::new(hx, hy, hz));
+        let n = |e: f64| ((e / VOXEL_SIZE).ceil() as usize).max(1);
+        let dims = [n(hx * 2.0), n(hy * 2.0), n(hz * 2.0)];
+        let cell = Vec3::new(
+            hx * 2.0 / dims[0] as f64,
+            hy * 2.0 / dims[1] as f64,
+            hz * 2.0 / dims[2] as f64,
+        );
+        let hp = vec![VOXEL_HP; dims[0] * dims[1] * dims[2]];
+        VoxelStructure { id, bounds, dims, cell, hp }
+    }
+
+    pub fn idx(&self, i: usize, j: usize, k: usize) -> usize {
+        i + self.dims[0] * (j + self.dims[1] * k)
+    }
+
+    pub fn voxel_id(v: [usize; 3]) -> String {
+        format!("vx-{}-{}-{}", v[0], v[1], v[2])
+    }
+
+    pub fn voxel_aabb(&self, i: usize, j: usize, k: usize) -> Aabb {
+        let min = Vec3::new(
+            self.bounds.min.x + i as f64 * self.cell.x,
+            self.bounds.min.y + j as f64 * self.cell.y,
+            self.bounds.min.z + k as f64 * self.cell.z,
+        );
+        Aabb { min, max: min.add(self.cell) }
+    }
+
+    pub fn live(&self, i: usize, j: usize, k: usize) -> bool {
+        self.hp[self.idx(i, j, k)] > 0
+    }
+
+    /// Grid index ranges whose cells overlap [x-pad, x+pad] × [z-pad, z+pad].
+    fn column_range(&self, x: f64, z: f64, pad: f64) -> Option<(std::ops::Range<usize>, std::ops::Range<usize>)> {
+        let clamp_axis = |lo: f64, hi: f64, min: f64, cell: f64, n: usize| -> Option<std::ops::Range<usize>> {
+            let a = ((lo - min) / cell).floor().max(0.0) as usize;
+            let b = ((hi - min) / cell).ceil().max(0.0) as usize;
+            if a >= n || b == 0 { None } else { Some(a..b.min(n)) }
+        };
+        let xi = clamp_axis(x - pad, x + pad, self.bounds.min.x, self.cell.x, self.dims[0])?;
+        let zi = clamp_axis(z - pad, z + pad, self.bounds.min.z, self.cell.z, self.dims[2])?;
+        Some((xi, zi))
+    }
+
+    /// Highest live-voxel top under (x, z) that is at or below `ymax`.
+    fn top_below(&self, x: f64, z: f64, pad: f64, ymax: f64) -> f64 {
+        let Some((xi, zi)) = self.column_range(x, z, pad) else { return 0.0 };
+        let mut top = 0.0f64;
+        for k in zi {
+            for i in xi.clone() {
+                for j in (0..self.dims[1]).rev() {
+                    if self.live(i, j, k) {
+                        let t = self.bounds.min.y + (j + 1) as f64 * self.cell.y;
+                        if t <= ymax {
+                            top = top.max(t);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        top
+    }
+
+    /// Does any live voxel block a hull at height `y` on column (x, z)?
+    fn blocks(&self, x: f64, z: f64, y: f64, pad: f64) -> bool {
+        if !self.bounds.contains_xz(x, z, pad) {
+            return false;
+        }
+        let Some((xi, zi)) = self.column_range(x, z, pad) else { return false };
+        for k in zi {
+            for i in xi.clone() {
+                for j in 0..self.dims[1] {
+                    if !self.live(i, j, k) {
+                        continue;
+                    }
+                    let lo = self.bounds.min.y + j as f64 * self.cell.y;
+                    let hi = lo + self.cell.y;
+                    if hi > y + 0.3 && lo < y + 3.5 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Nearest live voxel the ray hits, after a cheap bounding-AABB reject.
+    fn ray_hit(&self, origin: Vec3, dir: Vec3, tmax: f64) -> Option<(f64, [usize; 3])> {
+        self.bounds.ray_hit(origin, dir, tmax)?;
+        let mut best: Option<(f64, [usize; 3])> = None;
+        for k in 0..self.dims[2] {
+            for j in 0..self.dims[1] {
+                for i in 0..self.dims[0] {
+                    if !self.live(i, j, k) {
+                        continue;
+                    }
+                    if let Some(t) = self.voxel_aabb(i, j, k).ray_hit(origin, dir, tmax) {
+                        if best.is_none_or(|(bt, _)| t < bt) {
+                            best = Some((t, [i, j, k]));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn missing(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for k in 0..self.dims[2] {
+            for j in 0..self.dims[1] {
+                for i in 0..self.dims[0] {
+                    if !self.live(i, j, k) {
+                        out.push(Self::voxel_id([i, j, k]));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Split the authored CITY into static AABBs (tall towers, indestructible)
+/// and voxelized destructible structures (lower/mid buildings + catwalks).
+/// Ids are `bldg-{index into CITY}` so both sides agree with no negotiation.
+pub fn split_city() -> (Vec<Aabb>, Vec<VoxelStructure>) {
+    let mut stat = Vec::new();
+    let mut structures = Vec::new();
+    for (i, &t) in CITY.iter().enumerate() {
+        let (x, yc, z, hx, hy, hz) = t;
+        if hy <= DESTRUCTIBLE_MAX_HY {
+            structures.push(VoxelStructure::from_city_tuple(format!("bldg-{i}"), t));
+        } else {
+            stat.push(Aabb::centered(Vec3::new(x, yc, z), Vec3::new(hx, hy, hz)));
+        }
+    }
+    (stat, structures)
+}
+
 impl World {
     pub fn new(obstacles: Vec<Aabb>) -> World {
-        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, tracers: Vec::new(), dropped: Vec::new(), next_part_id: 0, now_ms: 0, next_event_id: 0 }
+        World::with_structures(obstacles, Vec::new())
+    }
+
+    pub fn with_structures(obstacles: Vec<Aabb>, structures: Vec<VoxelStructure>) -> World {
+        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, structures, tracers: Vec::new(), dropped: Vec::new(), next_part_id: 0, now_ms: 0, next_event_id: 0 }
     }
 
     pub fn obstacles(&self) -> &[Aabb] {
         &self.obstacles
+    }
+
+    pub fn structures(&self) -> &[VoxelStructure] {
+        &self.structures
     }
 
     pub fn mech(&self, id: &str) -> Option<&Mech> {
@@ -538,26 +708,38 @@ impl World {
                 }
             }
         }
-        self.step_fire(now_ms, &mut hits);
-        self.step_projectiles(dt, &mut hits);
+        // (shooter, structure index, voxel coords, amount) terrain damage
+        let mut terrain_hits: Vec<(String, usize, [usize; 3], i64)> = Vec::new();
+        self.step_fire(now_ms, &mut hits, &mut terrain_hits);
+        self.step_projectiles(dt, &mut hits, &mut terrain_hits);
         self.apply_damage(hits, now_ms, &mut facts);
+        self.apply_terrain_damage(terrain_hits, now_ms, &mut facts);
         facts
     }
 
-    /// Highest walkable surface under (x, z): the floor, or an obstacle top
-    /// the mech is above.
-    fn ground_y(obstacles: &[Aabb], x: f64, z: f64, y: f64) -> f64 {
-        obstacles
+    /// Highest walkable surface under (x, z): the floor, a static obstacle
+    /// top the mech is above, or the top of a live voxel (destroyed voxels
+    /// carry nobody — a blown-out catwalk drops you through the hole).
+    fn ground_y(obstacles: &[Aabb], structures: &[VoxelStructure], x: f64, z: f64, y: f64) -> f64 {
+        let pad = MECH_RADIUS * 0.5;
+        let stat = obstacles
             .iter()
-            .filter(|o| o.contains_xz(x, z, MECH_RADIUS * 0.5) && o.max.y <= y + 0.2)
+            .filter(|o| o.contains_xz(x, z, pad) && o.max.y <= y + 0.2)
             .map(|o| o.max.y)
-            .fold(0.0, f64::max)
+            .fold(0.0, f64::max);
+        structures
+            .iter()
+            .filter(|s| s.bounds.contains_xz(x, z, pad))
+            .map(|s| s.top_below(x, z, pad, y + 0.2))
+            .fold(stat, f64::max)
     }
 
     fn step_movement(&mut self, dt: f64, now_ms: u64) -> Vec<(String, f64, Vec3)> {
         // (stomper, impact speed, landing spot) for hard landings this tick
         let mut stomps: Vec<(String, f64, Vec3)> = Vec::new();
         let obstacles = self.obstacles.clone();
+        // borrow dance: mechs are mutated below, so lift the structures out
+        let structures = std::mem::take(&mut self.structures);
         for m in self.mechs.values_mut() {
             if !m.alive {
                 m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
@@ -587,7 +769,7 @@ impl World {
                 m.next_dash_ms = now_ms + DASH_COOLDOWN_MS;
             }
             // vertical: jump from the ground, jets anywhere (fuel = battery)
-            let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y);
+            let ground = Self::ground_y(&obstacles, &structures, m.pos.x, m.pos.z, m.pos.y);
             let grounded = m.pos.y <= ground + 1e-6;
             let can_jump = !matches!(m.spec.chassis, crate::parts::Chassis::Tracked);
             if (m.input.jump || m.jump_latch) && grounded && can_jump {
@@ -621,22 +803,26 @@ impl World {
             nx = nx.clamp(-ARENA_HALF, ARENA_HALF);
             nz = nz.clamp(-ARENA_HALF, ARENA_HALF);
             // per-axis obstacle rejection — but only obstacles taller than
-            // the mech's feet block it; airborne mechs clear low cover
-            let blocks = |o: &Aabb, x: f64, z: f64, y: f64| {
-                o.contains_xz(x, z, MECH_RADIUS)
-                    && o.max.y > y + 0.3       // tall enough to matter
-                    && o.min.y < y + 3.5       // low enough to hit the hull
+            // the mech's feet block it; airborne mechs clear low cover.
+            // Destructible structures consult live voxels: a hole shot
+            // through a wall is genuinely walkable.
+            let blocks = |x: f64, z: f64, y: f64| {
+                obstacles.iter().any(|o| {
+                    o.contains_xz(x, z, MECH_RADIUS)
+                        && o.max.y > y + 0.3   // tall enough to matter
+                        && o.min.y < y + 3.5   // low enough to hit the hull
+                }) || structures.iter().any(|s| s.blocks(x, z, y, MECH_RADIUS))
             };
-            if obstacles.iter().any(|o| blocks(o, nx, m.pos.z, m.pos.y)) {
+            if blocks(nx, m.pos.z, m.pos.y) {
                 nx = m.pos.x;
             }
-            if obstacles.iter().any(|o| blocks(o, nx, nz, m.pos.y)) {
+            if blocks(nx, nz, m.pos.y) {
                 nz = m.pos.z;
             }
             m.pos.x = nx;
             m.pos.z = nz;
             // land on whatever is now underneath
-            let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y.max(ground));
+            let ground = Self::ground_y(&obstacles, &structures, m.pos.x, m.pos.z, m.pos.y.max(ground));
             if m.pos.y <= ground {
                 let impact = -m.vy;
                 m.pos.y = ground;
@@ -650,6 +836,7 @@ impl World {
                 m.dash_vel = Vec3::default();
             }
         }
+        self.structures = structures;
         stomps
     }
 
@@ -657,14 +844,32 @@ impl World {
         Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos())
     }
 
+    /// Nearest solid surface along a ray: static obstacles and live voxels
+    /// of destructible structures (each behind a cheap bounds reject).
+    /// Returns the distance plus which voxel was struck, if any.
+    fn solid_ray(&self, origin: Vec3, dir: Vec3, tmax: f64) -> Option<(f64, Option<(usize, [usize; 3])>)> {
+        let mut best: Option<(f64, Option<(usize, [usize; 3])>)> = None;
+        for o in &self.obstacles {
+            if let Some(t) = o.ray_hit(origin, dir, tmax) {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, None));
+                }
+            }
+        }
+        for (si, s) in self.structures.iter().enumerate() {
+            if let Some((t, v)) = s.ray_hit(origin, dir, tmax) {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, Some((si, v))));
+                }
+            }
+        }
+        best
+    }
+
     /// Nearest vessel hit by a ray across all alive mechs except `exclude`,
     /// unless an obstacle is closer.
     fn raycast(&self, origin: Vec3, dir: Vec3, tmax: f64, exclude: &str) -> Option<(f64, String, String)> {
-        let obstacle_t = self
-            .obstacles
-            .iter()
-            .filter_map(|o| o.ray_hit(origin, dir, tmax))
-            .fold(f64::INFINITY, f64::min);
+        let obstacle_t = self.solid_ray(origin, dir, tmax).map(|(t, _)| t).unwrap_or(f64::INFINITY);
         let mut best: Option<(f64, String, String)> = None;
         for m in self.mechs.values() {
             if m.id == exclude || !m.alive {
@@ -681,7 +886,12 @@ impl World {
         best
     }
 
-    fn step_fire(&mut self, now_ms: u64, hits: &mut Vec<(String, String, String, i64)>) {
+    fn step_fire(
+        &mut self,
+        now_ms: u64,
+        hits: &mut Vec<(String, String, String, i64)>,
+        terrain_hits: &mut Vec<(String, usize, [usize; 3], i64)>,
+    ) {
         let shooter_ids: Vec<String> = self.mechs.keys().cloned().collect();
         for id in shooter_ids {
             let (fire, eye, dir, weapons, alive) = {
@@ -732,12 +942,9 @@ impl World {
                         m.next_fire_ms[slot] = now_ms + stats.refire_ms;
                         let damage = stats.damage + (charge / LASER_CHARGE_MAX_MS * 100.0) as i64;
                         let hit = self.raycast(eye, dir, 500.0, &id);
-                        let obstacle_t = self
-                            .obstacles
-                            .iter()
-                            .filter_map(|o| o.ray_hit(eye, dir, 500.0))
-                            .fold(f64::INFINITY, f64::min);
-                        let end_t = hit.as_ref().map(|(t, _, _)| *t).unwrap_or(obstacle_t.min(500.0));
+                        let solid = self.solid_ray(eye, dir, 500.0);
+                        let solid_t = solid.map(|(t, _)| t).unwrap_or(f64::INFINITY);
+                        let end_t = hit.as_ref().map(|(t, _, _)| *t).unwrap_or(solid_t.min(500.0));
                         self.tracers.push(TracerView {
                             from: muzzle,
                             to: eye.add(dir.scale(end_t)),
@@ -746,6 +953,8 @@ impl World {
                         });
                         if let Some((_, victim, vessel_hit)) = hit {
                             hits.push((id.clone(), victim, vessel_hit, damage));
+                        } else if let Some((_, Some((si, v)))) = solid {
+                            terrain_hits.push((id.clone(), si, v, damage));
                         }
                     }
                     continue;
@@ -856,13 +1065,10 @@ impl World {
                     _ => match stats.projectile {
                         None => {
                             let hit = self.raycast(eye, dir, 500.0, &id);
-                            let obstacle_t = self
-                                .obstacles
-                                .iter()
-                                .filter_map(|o| o.ray_hit(eye, dir, 500.0))
-                                .fold(f64::INFINITY, f64::min);
+                            let solid = self.solid_ray(eye, dir, 500.0);
+                            let solid_t = solid.map(|(t, _)| t).unwrap_or(f64::INFINITY);
                             let end_t =
-                                hit.as_ref().map(|(t, _, _)| *t).unwrap_or(obstacle_t.min(500.0));
+                                hit.as_ref().map(|(t, _, _)| *t).unwrap_or(solid_t.min(500.0));
                             self.tracers.push(TracerView {
                                 from: muzzle,
                                 to: eye.add(dir.scale(end_t)),
@@ -871,6 +1077,8 @@ impl World {
                             });
                             if let Some((_, victim, vessel_hit)) = hit {
                                 hits.push((id.clone(), victim, vessel_hit, stats.damage));
+                            } else if let Some((_, Some((si, v)))) = solid {
+                                terrain_hits.push((id.clone(), si, v, stats.damage));
                             }
                         }
                         Some(p) => {
@@ -889,18 +1097,19 @@ impl World {
         }
     }
 
-    fn step_projectiles(&mut self, dt: f64, hits: &mut Vec<(String, String, String, i64)>) {
+    fn step_projectiles(
+        &mut self,
+        dt: f64,
+        hits: &mut Vec<(String, String, String, i64)>,
+        terrain_hits: &mut Vec<(String, usize, [usize; 3], i64)>,
+    ) {
         let mut kept = Vec::new();
         let projectiles = std::mem::take(&mut self.projectiles);
         for mut p in projectiles {
             let travel = p.vel.len() * dt;
             let dir = p.vel.scale(1.0 / p.vel.len());
             let mech_hit = self.raycast(p.pos, dir, travel, &p.owner);
-            let obstacle_t = self
-                .obstacles
-                .iter()
-                .filter_map(|o| o.ray_hit(p.pos, dir, travel))
-                .fold(f64::INFINITY, f64::min);
+            let solid = self.solid_ray(p.pos, dir, travel);
             let wall_or_ground = {
                 let next = p.pos.add(dir.scale(travel));
                 next.x.abs() > ARENA_HALF || next.z.abs() > ARENA_HALF || next.y < 0.0
@@ -910,14 +1119,22 @@ impl World {
                     let at = p.pos.add(dir.scale(t));
                     hits.push((p.owner.clone(), victim.clone(), vessel.clone(), p.damage));
                     self.splash(&p, at, &victim, &vessel, hits);
+                    self.splash_terrain(&p, at, None, terrain_hits);
                 }
-                None if obstacle_t.is_finite() => {
-                    let at = p.pos.add(dir.scale(obstacle_t));
+                None if solid.is_some() => {
+                    let (t, voxel) = solid.unwrap();
+                    let at = p.pos.add(dir.scale(t));
+                    // direct hit on a destructible voxel takes full damage
+                    if let Some((si, v)) = voxel {
+                        terrain_hits.push((p.owner.clone(), si, v, p.damage));
+                    }
                     self.splash(&p, at, "", "", hits);
+                    self.splash_terrain(&p, at, voxel, terrain_hits);
                 }
                 None if wall_or_ground => {
                     let at = p.pos.add(dir.scale(travel));
                     self.splash(&p, at, "", "", hits);
+                    self.splash_terrain(&p, at, None, terrain_hits);
                 }
                 None => {
                     p.pos = p.pos.add(dir.scale(travel));
@@ -952,6 +1169,75 @@ impl World {
                 if m.vessel_aabb(vessel).center().dist(at) <= p.splash_radius {
                     hits.push((p.owner.clone(), m.id.clone(), vessel.clone(), p.splash_damage));
                 }
+            }
+        }
+    }
+
+    /// Splash damage to every live voxel near the explosion, except the
+    /// directly struck one (it already took full damage). Structures are
+    /// rejected wholesale when the blast cannot reach their bounds.
+    fn splash_terrain(
+        &self,
+        p: &Projectile,
+        at: Vec3,
+        direct: Option<(usize, [usize; 3])>,
+        terrain_hits: &mut Vec<(String, usize, [usize; 3], i64)>,
+    ) {
+        if p.splash_damage <= 0 || p.splash_radius <= 0.0 {
+            return;
+        }
+        for (si, s) in self.structures.iter().enumerate() {
+            // cheap reject: blast sphere vs structure bounds
+            let clamp = |v: f64, lo: f64, hi: f64| v.max(lo).min(hi);
+            let nearest = Vec3::new(
+                clamp(at.x, s.bounds.min.x, s.bounds.max.x),
+                clamp(at.y, s.bounds.min.y, s.bounds.max.y),
+                clamp(at.z, s.bounds.min.z, s.bounds.max.z),
+            );
+            if nearest.dist(at) > p.splash_radius {
+                continue;
+            }
+            for k in 0..s.dims[2] {
+                for j in 0..s.dims[1] {
+                    for i in 0..s.dims[0] {
+                        if !s.live(i, j, k) || direct == Some((si, [i, j, k])) {
+                            continue;
+                        }
+                        if s.voxel_aabb(i, j, k).center().dist(at) <= p.splash_radius {
+                            terrain_hits.push((p.owner.clone(), si, [i, j, k], p.splash_damage));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decrement voxel HP; a voxel crossing zero is removed from the world
+    /// (movement, ground and rays all consult live voxels only) and emits a
+    /// TerrainDestroyed fact for the client-side paperfold relay.
+    fn apply_terrain_damage(
+        &mut self,
+        terrain_hits: Vec<(String, usize, [usize; 3], i64)>,
+        now_ms: u64,
+        facts: &mut Vec<Fact>,
+    ) {
+        for (shooter, si, [i, j, k], amount) in terrain_hits {
+            let idx = self.structures[si].idx(i, j, k);
+            let hp = &mut self.structures[si].hp[idx];
+            if *hp <= 0 {
+                continue; // already rubble (e.g. double splash this tick)
+            }
+            *hp -= amount;
+            if *hp <= 0 {
+                *hp = 0;
+                let event_id = self.next_fact_id();
+                facts.push(Fact::TerrainDestroyed {
+                    event_id,
+                    structure: self.structures[si].id.clone(),
+                    voxel: VoxelStructure::voxel_id([i, j, k]),
+                    by: shooter,
+                    at_ms: now_ms,
+                });
             }
         }
     }
@@ -1696,6 +1982,150 @@ mod tests {
         assert_eq!(w.mech("a").unwrap().pos.z, z1, "stale throttle must expire");
         w.step(w.now_ms + 150);
         assert!(w.take_tracers().is_empty(), "stale fire must expire");
+    }
+
+    // ---- destructible terrain ----------------------------------------------
+
+    /// One-column wall dead ahead of the origin: x in [-1,1], z in [2,4],
+    /// two 2u voxel layers tall (y 0..4). Ids: vx-0-{j}-0.
+    fn wall() -> VoxelStructure {
+        VoxelStructure::from_city_tuple("wall-0".into(), (0.0, 2.0, 3.0, 1.0, 2.0, 1.0))
+    }
+
+    fn fire_once(w: &mut World, id: &str, pitch: f64) -> Vec<crate::model::Fact> {
+        let mut inp = input(0.0, 0.0);
+        inp.pitch = pitch;
+        inp.fire = [true, false];
+        w.set_input(id, inp);
+        w.step(w.now_ms + 1300) // past refire every step
+    }
+
+    #[test]
+    fn voxel_grid_derives_from_the_city_tuple() {
+        let s = wall();
+        assert_eq!(s.dims, [1, 2, 1]);
+        let v = s.voxel_aabb(0, 1, 0);
+        assert_eq!((v.min.y, v.max.y), (2.0, 4.0));
+        assert_eq!(VoxelStructure::voxel_id([0, 1, 0]), "vx-0-1-0");
+        // arena split: catwalks + lower buildings voxelize, towers stay static
+        let (stat, structs) = split_city();
+        assert_eq!(stat.len() + structs.len(), CITY.len());
+        assert!(structs.iter().any(|s| s.id == "bldg-28"), "catwalks are destructible");
+        assert!(structs.len() >= 13 && structs.len() <= 20, "got {}", structs.len());
+    }
+
+    #[test]
+    fn shooting_a_voxel_emits_terrain_destroyed_and_opens_a_walkable_hole() {
+        let mut w = World::with_structures(vec![], vec![wall()]);
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        // eye at y=3 firing flat: strikes the upper voxel (y 2..4); cannon 60 = one shot
+        let facts = fire_once(&mut w, "a", 0.0);
+        assert!(
+            facts.iter().any(|f| matches!(f,
+                crate::model::Fact::TerrainDestroyed { structure, voxel, by, .. }
+                    if structure == "wall-0" && voxel == "vx-0-1-0" && by == "a")),
+            "{facts:?}"
+        );
+        // still blocked: the lower voxel stands
+        for _ in 0..20 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().pos.z < 2.0, "lower voxel must still block");
+        // shoot out the lower voxel (aim down at its center from the eye)
+        let m_z = w.mech("a").unwrap().pos.z;
+        let pitch = (-(3.0 - 1.0) / (3.0 - m_z)).atan();
+        let facts = fire_once(&mut w, "a", pitch);
+        assert!(
+            facts.iter().any(|f| matches!(f,
+                crate::model::Fact::TerrainDestroyed { voxel, .. } if voxel == "vx-0-0-0")),
+            "{facts:?}"
+        );
+        // the wall is gone: walk straight through the hole
+        for _ in 0..30 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().pos.z > 4.0, "must walk through, z = {}", w.mech("a").unwrap().pos.z);
+    }
+
+    #[test]
+    fn terrain_blocks_rays_until_destroyed() {
+        let mut w = World::with_structures(vec![], vec![wall()]);
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        spawn(&mut w, "b", "biped", &[], (0.0, 20.0)); // behind the wall
+        // first shot eats the wall voxel, not b
+        let facts = fire_once(&mut w, "a", 0.0);
+        assert!(!facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { .. })));
+        assert!(facts.iter().any(|f| matches!(f, crate::model::Fact::TerrainDestroyed { .. })));
+        // with the voxel gone, the next shot reaches b's core
+        let facts = fire_once(&mut w, "a", 0.0);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, .. } if victim == "b")),
+            "{facts:?}"
+        );
+    }
+
+    #[test]
+    fn rockets_blast_multiple_voxels() {
+        // a fat destructible slab so the 6u splash covers several cells
+        let slab = VoxelStructure::from_city_tuple("slab".into(), (0.0, 3.0, 22.0, 4.0, 3.0, 2.0));
+        let mut w = World::with_structures(vec![], vec![slab]);
+        spawn(&mut w, "a", "biped", &["rocket"], (0.0, 0.0));
+        let mut destroyed = 0usize;
+        for _ in 0..12 {
+            let mut inp = input(0.0, 0.0);
+            inp.fire = [true, false];
+            w.set_input("a", inp);
+            // fine-grained ticks so the rocket flies and detonates
+            for _ in 0..30 {
+                let f = w.step(w.now_ms + 50);
+                destroyed += f.iter().filter(|f| matches!(f, crate::model::Fact::TerrainDestroyed { .. })).count();
+            }
+            if destroyed >= 2 {
+                break;
+            }
+        }
+        assert!(destroyed >= 2, "rockets should carve out multiple voxels, got {destroyed}");
+    }
+
+    #[test]
+    fn indestructible_towers_shrug_off_fire() {
+        // a static AABB wall: same geometry, zero facts, still blocks after shots
+        let tower = Aabb::centered(Vec3::new(0.0, 2.0, 3.0), Vec3::new(1.0, 2.0, 1.0));
+        let mut w = World::new(vec![tower]);
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        for _ in 0..3 {
+            let facts = fire_once(&mut w, "a", 0.0);
+            assert!(facts.is_empty(), "static terrain emits nothing: {facts:?}");
+        }
+        for _ in 0..20 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().pos.z < 2.0, "tower must still block");
+    }
+
+    #[test]
+    fn ground_respects_removed_voxels_falling_through_a_destroyed_catwalk() {
+        // catwalk deck: top at 21 (y 20..21), one voxel layer
+        let deck = VoxelStructure::from_city_tuple("deck".into(), (0.0, 20.5, 0.0, 2.0, 0.5, 2.0));
+        let mut w = World::with_structures(vec![], vec![deck]);
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.mechs.get_mut("a").unwrap().pos.y = 21.0;
+        // standing on the deck: gravity holds them at 21
+        for _ in 0..10 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert_eq!(w.mech("a").unwrap().pos.y, 21.0, "deck carries the mech");
+        // blow out every deck voxel under them
+        for i in 0..2 {
+            for k in 0..2 {
+                let idx = w.structures[0].idx(i, 0, k);
+                w.structures[0].hp[idx] = 0;
+            }
+        }
+        for _ in 0..60 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert_eq!(w.mech("a").unwrap().pos.y, 0.0, "must fall through the hole");
     }
 
     #[test]

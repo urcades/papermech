@@ -13,7 +13,8 @@ import { Inventory } from "./inventory";
 import { Net } from "./net";
 import { salvageableIds } from "./salvage";
 import { statusLines } from "./profiles";
-import type { Fact, GameStateView, InputState, MechView, Snapshot } from "./protocol";
+import { TerrainMirror, cellSize, isDestructible, structureDims, voxelCenter, voxelId, type CityTuple } from "./terrain";
+import type { Fact, GameStateView, InputState, MechView, Snapshot, TerrainStructView } from "./protocol";
 
 const ARENA_HALF = 60;
 const INTERP_DELAY_MS = 70;
@@ -229,6 +230,9 @@ export class Game {
           }
           break;
         }
+        case "terrain":
+          this.applyTerrainSummary(msg.structures);
+          break;
         case "event":
           for (const f of msg.facts) this.onFact(f);
           break;
@@ -263,6 +267,11 @@ export class Game {
   }
 
   private onFact(fact: Fact): void {
+    // terrain facts touch the arena, not any mech mirror
+    if ("terrain_destroyed" in fact) {
+      this.removeTerrainVoxel(fact.terrain_destroyed.structure, fact.terrain_destroyed.voxel, true);
+      return;
+    }
     if (!this.playerId || !this.mirror) return;
     // own mech: run the full relay — patch, re-judge, HUD flips
     if ("salvaged" in fact) {
@@ -422,9 +431,15 @@ export class Game {
       (color) => new THREE.MeshLambertMaterial({ color, flatShading: true }),
     );
     const deckMat = new THREE.MeshLambertMaterial({ color: 0x8a7a55, flatShading: true });
-    for (const [x, yc, z, hx, hy, hz] of CITY) {
+    CITY.forEach((tuple, idx) => {
+      const [x, yc, z, hx, hy, hz] = tuple;
       const isDeck = hy <= 0.5;
       const mat = isDeck ? deckMat : shades[Math.min(3, Math.floor((hy * 2) / 18))];
+      if (isDestructible(tuple)) {
+        // lower/mid buildings + catwalks render per-voxel so holes are real
+        this.buildDestructible(`bldg-${idx}`, tuple, mat);
+        return;
+      }
       const box = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), mat);
       box.position.set(x, yc, z);
       this.scene.add(box);
@@ -434,7 +449,7 @@ export class Game {
         cap.position.set(x, yc + hy + 0.25, z);
         this.scene.add(cap);
       }
-    }
+    });
     this.scatterClutter();
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
     for (const [x, z, w, d] of [
@@ -446,6 +461,67 @@ export class Game {
       const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 60, d), wallMat);
       wall.position.set(x, 30, z);
       this.scene.add(wall);
+    }
+  }
+
+  /** structure id -> render + structural mirror for destructible terrain */
+  private terrain = new Map<
+    string,
+    { mirror: TerrainMirror; mesh: THREE.InstancedMesh; slot: Map<string, number>; tuple: CityTuple }
+  >();
+
+  /** One InstancedMesh per destructible structure; one instance per voxel. */
+  private buildDestructible(id: string, tuple: CityTuple, mat: THREE.Material): void {
+    const [nx, ny, nz] = structureDims(tuple);
+    const [cx, cy, cz] = cellSize(tuple);
+    const mesh = new THREE.InstancedMesh(new THREE.BoxGeometry(cx, cy, cz), mat, nx * ny * nz);
+    const slot = new Map<string, number>();
+    const m = new THREE.Matrix4();
+    let n = 0;
+    for (let k = 0; k < nz; k++)
+      for (let j = 0; j < ny; j++)
+        for (let i = 0; i < nx; i++) {
+          const c = voxelCenter(tuple, i, j, k);
+          mesh.setMatrixAt(n, m.makeTranslation(c.x, c.y, c.z));
+          slot.set(voxelId(i, j, k), n);
+          n++;
+        }
+    mesh.instanceMatrix.needsUpdate = true;
+    this.scene.add(mesh);
+    this.terrain.set(id, { mirror: new TerrainMirror(id, tuple), mesh, slot, tuple });
+  }
+
+  /** Welcome-time voxel state: knock out everything already destroyed. */
+  private applyTerrainSummary(structures: TerrainStructView[]): void {
+    for (const s of structures) {
+      for (const v of s.missing) this.removeTerrainVoxel(s.id, v, false);
+    }
+  }
+
+  /**
+   * The terrain relay: the same fact every other client got becomes the
+   * same paperfold deleteVessel patch (TerrainMirror), the instance
+   * disappears, and papermold re-judges "standing".
+   */
+  private removeTerrainVoxel(structureId: string, voxel: string, fx: boolean): void {
+    const t = this.terrain.get(structureId);
+    if (!t) return;
+    const wasStanding = t.mirror.isStanding();
+    if (!t.mirror.removeVoxel(voxel)) return; // already gone
+    const n = t.slot.get(voxel);
+    if (n !== undefined) {
+      t.mesh.setMatrixAt(n, new THREE.Matrix4().makeScale(0, 0, 0));
+      t.mesh.instanceMatrix.needsUpdate = true;
+    }
+    if (fx) {
+      const m = voxel.match(/^vx-(\d+)-(\d+)-(\d+)$/);
+      if (m) {
+        const c = voxelCenter(t.tuple, +m[1], +m[2], +m[3]);
+        const at = new THREE.Vector3(c.x, c.y, c.z);
+        this.fx.explosion(at, 0.8);
+        this.fx.smokePuff(at, 0.6);
+      }
+      if (wasStanding && !t.mirror.isStanding()) this.flashFeed(`${structureId} leveled`);
     }
   }
 

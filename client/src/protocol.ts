@@ -13,7 +13,8 @@ export type Fact =
   | { kill: { event_id: number; killer: string; victim: string; at_ms: number } }
   | { spawn: { event_id: number; player: string; at_ms: number } }
   | { despawn: { event_id: number; player: string; at_ms: number } }
-  | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } };
+  | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } }
+  | { terrain_destroyed: { event_id: number; structure: string; voxel: string; by: string; at_ms: number } };
 
 export type MechView = {
   id: string;
@@ -51,8 +52,12 @@ export type ScoreRow = {
 
 export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[] };
 
+/** Initial voxel state, sent once per connection right after welcome. */
+export type TerrainStructView = { id: string; dims: [number, number, number]; missing: string[] };
+
 export type ServerMsg =
   | ({ type: "welcome" } & { player_id: string })
+  | { type: "terrain"; structures: TerrainStructView[] }
   | ({ type: "snapshot" } & Snapshot)
   | { type: "event"; facts: Fact[] }
   | ({ type: "gamestate" } & GameStateView)
