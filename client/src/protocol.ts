@@ -14,7 +14,8 @@ export type Fact =
   | { spawn: { event_id: number; player: string; at_ms: number } }
   | { despawn: { event_id: number; player: string; at_ms: number } }
   | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } }
-  | { terrain_destroyed: { event_id: number; structure: string; voxel: string; by: string; at_ms: number } };
+  | { terrain_destroyed: { event_id: number; structure: string; voxel: string; by: string; at_ms: number } }
+  | { name_bound: { event_id: number; player: string; name: string; at_ms: number } };
 
 export type MechView = {
   id: string;

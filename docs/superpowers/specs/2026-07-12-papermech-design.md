@@ -193,3 +193,33 @@ server-counts → paperfold-reifies → papermold-judges relay as mech damage.
   instance per voxel); a destroyed voxel's instance is scaled to zero and a
   small debris explosion + smoke puff fires at the voxel center. Static
   towers keep the original single-box rendering.
+## Addendum — fold persistence + match chronicle (2026-07-12)
+
+The fold DB moves from a wiped temp path to a durable default
+(`server/data/papermech.db`; `MECH_DB` overrides, `MECH_FRESH=1` wipes).
+The fact log becomes persistent match memory — "the fact log IS the demo
+file" — and event ids continue across restarts via the existing Count offset.
+
+New pieces, all additive (no existing fact variant or pipeline branch touched):
+
+- **`Fact::NameBound { event_id, player, name, at_ms }`** — appended as the
+  LAST enum variant (postcard variant-index compat) and emitted on every
+  join/respawn. It binds a pilot name to a slot from that point in the log.
+- **`GET /career`** — all-time stats per pilot NAME. Computed by a read-time
+  walk of the bag (one walk per request, uncached): NameBound facts partition
+  each slot's history into name ranges; Kill/Damage/PartDestroyed facts are
+  attributed to whichever name held the slot then. Slot reuse cannot leak
+  stats between pilots. This deliberately showcases "the log is queryable
+  truth" rather than adding invasive per-name pipeline branches.
+- **`GET /replay?limit=N`** — the ordered fact log as JSON. Both HTTP routes
+  answer through the ingest thread (a `Cmd::Query` with a reply channel keeps
+  the fold stream single-owner) and carry `Access-Control-Allow-Origin: *`
+  for the vite origin.
+- **Match chronicle** (`?replay=1` client mode) — fetches `/replay` and
+  renders a scrubbable timeline: kill-feed style events around the cursor +
+  per-mech structural state, replayed through the existing
+  MechMirror/factToPatch relay onto a default biped stand-in per Spawn
+  (original garage builds are not in the facts). The paperdoll SVG diagram is
+  extracted from inventory.ts into `client/src/diagram.ts` and shared.
+- **Garage CAREER panel** — top-5 rows from `/career`, fetched once per
+  garage show, silent on failure.

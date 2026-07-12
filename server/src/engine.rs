@@ -150,7 +150,66 @@ impl Engine {
             },
             Cmd::Disconnect { conn_id } => self.disconnect(conn_id),
             Cmd::Tick { now_ms } => self.tick(now_ms),
+            Cmd::Query { q, reply } => {
+                let json = match q {
+                    Query::Career => serde_json::to_string(&self.career()).unwrap(),
+                    Query::Replay { limit } => serde_json::to_string(&self.replay(limit)).unwrap(),
+                };
+                let _ = reply.send(json); // requester may have timed out; fine
+                vec![]
+            }
         }
+    }
+
+    /// All-time career stats keyed by pilot NAME, not slot. One walk of the
+    /// durable bag per call: NameBound facts partition the log into
+    /// slot→name time ranges; every combat fact is attributed to whichever
+    /// name held the slot at that point. Facts predating any binding for a
+    /// slot are skipped. Nothing is cached — the log is the queryable truth.
+    pub fn career(&self) -> Vec<CareerRow> {
+        let facts = self.replay(None);
+        let mut bound: BTreeMap<String, String> = BTreeMap::new(); // slot -> name
+        let mut rows: BTreeMap<String, CareerRow> = BTreeMap::new();
+        for f in &facts {
+            match f {
+                Fact::NameBound { player, name, .. } => {
+                    bound.insert(player.clone(), name.clone());
+                    rows.entry(name.clone()).or_insert_with(|| CareerRow { name: name.clone(), ..Default::default() });
+                }
+                Fact::Kill { killer, victim, .. } => {
+                    if let Some(n) = bound.get(killer).cloned() {
+                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).kills += 1;
+                    }
+                    if let Some(n) = bound.get(victim).cloned() {
+                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).deaths += 1;
+                    }
+                }
+                Fact::Damage { shooter, amount, .. } => {
+                    if let Some(n) = bound.get(shooter).cloned() {
+                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).damage_dealt += amount;
+                    }
+                }
+                Fact::PartDestroyed { victim, .. } => {
+                    if let Some(n) = bound.get(victim).cloned() {
+                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).parts_lost += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out: Vec<CareerRow> = rows.into_values().collect();
+        out.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    /// The full ordered fact log (ascending event_id) — the demo file.
+    pub fn replay(&self, limit: Option<usize>) -> Vec<Fact> {
+        let mut facts: Vec<Fact> = self.st.rtx(|(_, bag, ..)| bag.iter().map(|(f, _)| f).collect());
+        facts.sort_by_key(Fact::event_id);
+        if let Some(n) = limit {
+            facts.truncate(n);
+        }
+        facts
     }
 
     fn join(&mut self, conn_id: u64, name: String, body: serde_json::Value) -> Vec<Outbound> {
@@ -171,13 +230,17 @@ impl Engine {
             .unwrap();
         let (x, z, yaw) = SPAWN_POINTS[slot[1..].parse::<usize>().unwrap() - 1];
         self.world.spawn_mech(&slot, &name, spec, x, z, yaw);
-        self.players.push(Player { conn_id, player_id: slot.clone(), name, body });
+        self.players.push(Player { conn_id, player_id: slot.clone(), name: name.clone(), body });
+        let bind = Fact::NameBound { event_id: self.fact_id(), player: slot.clone(), name, at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: slot.clone(), at_ms: self.world.now_ms };
-        self.st.wtx(|tx| tx.insert(&fact));
+        self.st.wtx(|tx| {
+            tx.insert(&bind);
+            tx.insert(&fact);
+        });
         vec![
             Outbound::To(conn_id, ServerMsg::Welcome { player_id: slot }),
             Outbound::To(conn_id, self.terrain_msg()),
-            Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
+            Outbound::Broadcast(ServerMsg::Event { facts: vec![bind, fact] }),
             Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
         ]
     }
@@ -198,9 +261,13 @@ impl Engine {
         let (x, z, yaw) = SPAWN_POINTS[p.player_id[1..].parse::<usize>().unwrap() - 1];
         self.world.remove_mech(&p.player_id);
         self.world.spawn_mech(&p.player_id, &p.name, spec, x, z, yaw);
+        let bind = Fact::NameBound { event_id: self.fact_id(), player: p.player_id.clone(), name: p.name.clone(), at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: p.player_id.clone(), at_ms: self.world.now_ms };
-        self.st.wtx(|tx| tx.insert(&fact));
-        vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] })]
+        self.st.wtx(|tx| {
+            tx.insert(&bind);
+            tx.insert(&fact);
+        });
+        vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![bind, fact] })]
     }
 
     fn salvage(&mut self, conn_id: u64, part_id: u64, target: &str) -> Vec<Outbound> {
@@ -250,7 +317,8 @@ impl Engine {
                 | Fact::Spawn { event_id, .. }
                 | Fact::Despawn { event_id, .. }
                 | Fact::Salvaged { event_id, .. }
-                | Fact::TerrainDestroyed { event_id, .. } => *event_id = id,
+                | Fact::TerrainDestroyed { event_id, .. }
+                | Fact::NameBound { event_id, .. } => *event_id = id,
             }
         }
         let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
@@ -368,10 +436,14 @@ mod tests {
     use super::*;
     use crate::parts::tests::body;
 
-    fn fresh(name: &str) -> Engine {
+    fn test_db(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("papermech-test-{name}.db"));
         let _ = std::fs::remove_dir_all(&path);
-        Engine::with_obstacles(&path, vec![]) // clear firing lines for tests
+        path
+    }
+
+    fn fresh(name: &str) -> Engine {
+        Engine::with_obstacles(&test_db(name), vec![]) // clear firing lines for tests
     }
 
     fn join(e: &mut Engine, conn: u64, name: &str) -> Vec<Outbound> {
@@ -456,6 +528,99 @@ mod tests {
         join(&mut e, 1, "alice");
         let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Respawn { body: body("quad", &["mg"], &[]) } });
         assert!(matches!(&out[0], Outbound::To(1, ServerMsg::Reject { reason }) if reason.contains("alive")));
+    }
+
+    /// Tick with p1 firing weapon slot 0 until p1's kill count reaches `want`.
+    fn fire_until_kills(e: &mut Engine, want: i64, mut now: u64) -> u64 {
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        for _ in 0..80u64 {
+            e.apply(Cmd::Wire { conn_id: e.players.iter().find(|p| p.player_id == "p1").unwrap().conn_id, cmd: WireCmd::Input { seq: now, input: aim } });
+            now += 1300;
+            e.apply(Cmd::Tick { now_ms: now });
+            if e.replay(None).iter().filter(|f| matches!(f, Fact::Kill { .. })).count() as i64 >= want {
+                return now;
+            }
+        }
+        panic!("no kill happened: {:?}", e.gamestate());
+    }
+
+    #[test]
+    fn facts_survive_reopen_and_event_ids_continue() {
+        let path = test_db("persist");
+        let max_before;
+        {
+            let mut e = Engine::with_obstacles(&path, vec![]);
+            join(&mut e, 1, "alice");
+            let facts = e.replay(None);
+            assert!(facts.iter().any(|f| matches!(f, Fact::NameBound { name, .. } if name == "alice")));
+            assert!(facts.iter().any(|f| matches!(f, Fact::Spawn { .. })));
+            max_before = facts.iter().map(Fact::event_id).max().unwrap();
+        } // drop: engine + fold stream closed
+        let mut e = Engine::with_obstacles(&path, vec![]);
+        let facts = e.replay(None);
+        assert!(
+            facts.iter().any(|f| matches!(f, Fact::NameBound { name, .. } if name == "alice")),
+            "durable log lost alice across reopen"
+        );
+        // new facts land strictly after everything already stored
+        join(&mut e, 2, "bob");
+        let new_min = e
+            .replay(None)
+            .iter()
+            .filter(|f| matches!(f, Fact::NameBound { name, .. } if name == "bob"))
+            .map(Fact::event_id)
+            .min()
+            .unwrap();
+        assert!(new_min > max_before, "event ids collided across restart: {new_min} <= {max_before}");
+        // and career reads fine off the reopened log
+        assert!(e.career().iter().any(|r| r.name == "alice"));
+    }
+
+    #[test]
+    fn career_attributes_kills_by_name_across_slot_reuse() {
+        let mut e = fresh("career");
+        join(&mut e, 1, "alice"); // p1
+        join(&mut e, 2, "bob"); // p2
+        let now = fire_until_kills(&mut e, 1, 0);
+        // alice leaves; carol takes the same p1 slot
+        e.apply(Cmd::Disconnect { conn_id: 1 });
+        let out = join(&mut e, 3, "carol");
+        assert_eq!(welcome_id(&out).unwrap(), "p1");
+        // bob rebuilds and dies again — this kill belongs to carol, not alice
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Respawn { body: body("biped", &["cannon"], &[]) } });
+        fire_until_kills(&mut e, 2, now);
+        let career = e.career();
+        let get = |n: &str| career.iter().find(|r| r.name == n).cloned().unwrap_or_default();
+        assert_eq!(get("alice").kills, 1, "alice keeps exactly her own kill: {career:?}");
+        assert_eq!(get("carol").kills, 1, "carol's kill must not credit alice: {career:?}");
+        assert_eq!(get("bob").deaths, 2);
+        assert_eq!(get("bob").kills, 0);
+        // sorted by kills desc
+        assert!(career.windows(2).all(|w| w[0].kills >= w[1].kills));
+    }
+
+    #[test]
+    fn replay_is_ordered_and_capped() {
+        let mut e = fresh("replay");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        fire_until_kills(&mut e, 1, 0);
+        let facts = e.replay(None);
+        assert!(facts.len() > 4);
+        assert!(facts.windows(2).all(|w| w[0].event_id() < w[1].event_id()), "replay not ordered");
+        assert_eq!(e.replay(Some(3)).len(), 3);
+        assert_eq!(e.replay(Some(3))[0].event_id(), facts[0].event_id());
+    }
+
+    #[test]
+    fn query_cmd_answers_over_channel() {
+        let mut e = fresh("query");
+        join(&mut e, 1, "alice");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = e.apply(Cmd::Query { q: Query::Career, reply: tx });
+        assert!(out.is_empty());
+        let json = rx.recv().unwrap();
+        assert!(json.contains("alice"), "{json}");
     }
 
     #[test]

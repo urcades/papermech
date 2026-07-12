@@ -17,22 +17,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::{
     Router,
-    extract::State,
+    extract::{Query as UrlQuery, State},
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
+    http::StatusCode,
     response::Html,
     routing::get,
 };
 use tokio::sync::broadcast;
 
 use engine::{Engine, Outbound};
-use model::{Cmd, TICK_MS, WireCmd};
+use model::{Cmd, Query, TICK_MS, WireCmd};
 
 /// (Some(conn_id), json) is for one client; (None, json) is for everyone.
 type Outgoing = (Option<u64>, String);
 
 fn main() {
-    let db_path = std::env::temp_dir().join("papermech.db");
-    let _ = std::fs::remove_dir_all(&db_path); // fresh arena per run
+    // Durable by default: the fact log IS the demo file and survives restarts.
+    // MECH_DB=path overrides; MECH_FRESH=1 wipes for a clean arena.
+    let db_path = std::env::var("MECH_DB")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("data/papermech.db"));
+    if std::env::var("MECH_FRESH").is_ok_and(|v| v == "1") {
+        let _ = std::fs::remove_dir_all(&db_path);
+    }
+    if let Some(parent) = db_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (out_tx, _) = broadcast::channel::<Outgoing>(1024);
@@ -71,6 +81,8 @@ async fn serve(cmd_tx: mpsc::Sender<Cmd>, out_tx: broadcast::Sender<Outgoing>) {
     let app = Router::new()
         .route("/", get(index))
         .route("/ws", get(ws_upgrade))
+        .route("/career", get(career))
+        .route("/replay", get(replay))
         .with_state((cmd_tx, out_tx));
 
     let port: u16 = std::env::var("MECH_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
@@ -119,6 +131,48 @@ async fn handle_socket(mut socket: WebSocket, (cmd_tx, out_tx): AppState) {
         }
     }
     let _ = cmd_tx.send(Cmd::Disconnect { conn_id });
+}
+
+/// Ask the ingest thread (the single fold owner) a query and await its JSON.
+/// The vite client lives on another origin (:5173), hence the CORS header.
+async fn answer(cmd_tx: mpsc::Sender<Cmd>, q: Query) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (reply_tx, reply_rx) = mpsc::channel::<String>();
+    let sent = cmd_tx.send(Cmd::Query { q, reply: reply_tx }).is_ok();
+    let json = if sent {
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(5)).ok())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    match json {
+        Some(body) => (
+            StatusCode::OK,
+            [("content-type", "application/json"), ("access-control-allow-origin", "*")],
+            body,
+        )
+            .into_response(),
+        None => (StatusCode::SERVICE_UNAVAILABLE, [("access-control-allow-origin", "*")], "engine unavailable")
+            .into_response(),
+    }
+}
+
+async fn career(State((cmd_tx, _)): State<AppState>) -> axum::response::Response {
+    answer(cmd_tx, Query::Career).await
+}
+
+#[derive(serde::Deserialize)]
+struct ReplayParams {
+    limit: Option<usize>,
+}
+
+async fn replay(
+    State((cmd_tx, _)): State<AppState>,
+    UrlQuery(params): UrlQuery<ReplayParams>,
+) -> axum::response::Response {
+    answer(cmd_tx, Query::Replay { limit: params.limit }).await
 }
 
 fn now_ms() -> u64 {

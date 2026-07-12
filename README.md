@@ -38,6 +38,30 @@ npm run dev                           # open http://localhost:5173
 
 If the server is not on port 3000, open `http://localhost:5173/?server=<port>`.
 
+### Persistence
+
+The fold DB is durable by default at `server/data/papermech.db` — facts and
+views survive restarts, and event ids continue where the last run stopped.
+
+- `MECH_DB=<path>` — put the DB somewhere else
+- `MECH_FRESH=1` — wipe on boot for a clean arena
+
+Because the fact log is durable, it doubles as the match's demo file:
+
+- `GET /career` — all-time stats per pilot **name** (not slot), computed by a
+  read-time walk of the log: `NameBound` facts partition slot history into
+  name ranges, so a slot reused by another pilot never leaks kills. JSON,
+  sorted by kills. Nothing cached — the log is the queryable truth.
+- `GET /replay?limit=N` — the full ordered fact log as JSON.
+- `http://localhost:5173/?replay=1` (`&server=<port>` as usual) — the **match
+  chronicle**: instead of joining, the client fetches `/replay` and renders a
+  scrubbable timeline — the event feed around the cursor plus each mech's
+  structural state at that point, replayed through the same
+  MechMirror/paperfold relay onto a default biped stand-in per spawn. A
+  chronicle of structural history, not a 3D replay.
+
+The garage overlay also shows a top-5 all-time CAREER table from `/career`.
+
 Up to 4 pilots; open more browser windows to join. A scripted bot pilot for
 playtesting:
 
@@ -144,6 +168,8 @@ right after `welcome`, then stay in sync on facts alone.
 ```sh
 cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
 npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
+cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
+npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
 ```
 
 ## Layout
