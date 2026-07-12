@@ -30,6 +30,7 @@ export type MechView = {
   ammo: [number | null, number | null];
   shielded: boolean;
   charge: number;
+  jet_locked: boolean;
 };
 
 export type Snapshot = {

@@ -66,7 +66,12 @@ WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapon
 ## Movement & energy
 
 Space jumps (bipeds and quads); double-tap-and-hold space fires the
-thrusters. Everything — jets, blade swings, laser charging, the aegis
+thrusters — and any single tap while already airborne lights them too
+(drop off a ledge, tap space to soften the landing). Burning the battery
+to zero cuts the jets: you fall, and they will not relight until the
+battery recovers AND you release the trigger (the EN bar shows red while
+locked out). Hard landings (fast falls) stomp any mech underneath for
+impact-scaled damage. Everything — jets, blade swings, laser charging, the aegis
 bubble — drains **one shared battery** that regenerates constantly
 (AC6-stamina style; boosting while charging a laser drains it doubly fast).
 Garage **power modules** add +50 max energy each but cost 100 pts and

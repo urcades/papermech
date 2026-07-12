@@ -286,6 +286,7 @@ impl Engine {
                     shielded: m.shielded(self.world.now_ms),
                     charge: (m.charge_ms[0].max(m.charge_ms[1]) / crate::model::LASER_CHARGE_MAX_MS)
                         .clamp(0.0, 1.0),
+                    jet_locked: m.jet_locked,
                 })
                 .collect(),
             projectiles: self

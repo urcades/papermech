@@ -29,6 +29,12 @@ pub const ENERGY_PER_MODULE: f64 = 50.0;
 pub const POWER_MODULE_COST: i64 = 100;
 pub const POWER_MODULE_SPEED_PENALTY: f64 = 0.5;
 pub const JET_DRAIN: f64 = 32.0; // per second
+/// Hitting 0 energy cuts the jets until the battery recovers to this level.
+pub const JET_RECOVER: f64 = 20.0;
+/// Landing faster than this stomps whatever you land on.
+pub const STOMP_MIN_SPEED: f64 = 12.0;
+pub const STOMP_DMG_PER_SPEED: f64 = 10.0;
+pub const STOMP_RADIUS: f64 = 2.5;
 pub const JET_ACCEL: f64 = 40.0;
 pub const JET_MAX_RISE: f64 = 8.0;
 pub const JUMP_IMPULSE: f64 = 10.0;
@@ -133,6 +139,7 @@ pub struct MechView {
     pub ammo: [Option<i64>; 2],
     pub shielded: bool,
     pub charge: f64, // 0..1 while a laser is charging (for beam visuals)
+    pub jet_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -292,8 +292,14 @@ export class Game {
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
         const now = performance.now();
-        if (now - this.lastSpaceDown < 300) {
-          this.jetHeld = true; // double-tap: thrusters while held
+        const me = this.snapshots[this.snapshots.length - 1]?.snap.mechs.find(
+          (m) => m.id === this.playerId,
+        );
+        const airborne = (me?.pos.y ?? 0) > 0.15;
+        if (airborne || now - this.lastSpaceDown < 300) {
+          // any tap while airborne (or a quick double-tap from the ground)
+          // lights the thrusters for as long as space is held
+          this.jetHeld = true;
         } else {
           this.jumpQueued = true;
         }
@@ -576,7 +582,7 @@ export class Game {
       .join("");
     const epct = me.energy_max > 0 ? (me.energy / me.energy_max) * 100 : 0;
     const meters = `
-      <div class="meter"><span>EN</span><div class="bar"><div class="fill en" style="width:${epct.toFixed(0)}%"></div></div>
+      <div class="meter"><span>EN</span><div class="bar"><div class="fill en ${me.jet_locked ? "locked" : ""}" style="width:${epct.toFixed(0)}%"></div></div>
         <small>${Math.round(me.energy)}/${Math.round(me.energy_max)}</small></div>
       ${me.charge > 0 ? `<div class="meter"><span>CHG</span><div class="bar"><div class="fill chg" style="width:${(me.charge * 100).toFixed(0)}%"></div></div></div>` : ""}
       ${me.shielded ? `<div class="shielded">AEGIS ACTIVE</div>` : ""}`;

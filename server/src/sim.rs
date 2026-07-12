@@ -8,8 +8,9 @@ use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
     BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE, ENERGY_CAP,
     ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE,
-    JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY,
-    SALVAGE_RANGE, TracerView, Vec3, WEAPON_VESSEL_HP,
+    JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS,
+    POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS,
+    TracerView, Vec3, WEAPON_VESSEL_HP,
 };
 use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
@@ -104,6 +105,8 @@ pub struct Mech {
     pub energy_max: f64,
     pub ammo: [Option<i64>; 2],
     pub shield_until_ms: u64,
+    /// true after the battery hit 0 mid-burn; jets stay dead until recovery
+    pub jet_locked: bool,
     /// ms of laser charge accumulated per slot while the trigger is held
     pub charge_ms: [f64; 2],
     input: InputState,
@@ -413,6 +416,7 @@ impl World {
                 energy_max,
                 ammo,
                 shield_until_ms: 0,
+                jet_locked: false,
                 charge_ms: [0.0, 0.0],
                 input: InputState::default(),
                 dash_vel: Vec3::default(),
@@ -459,9 +463,40 @@ impl World {
         self.dropped.retain(|p| p.expires_ms > now_ms);
         let mut facts = Vec::new();
 
-        self.step_movement(dt, now_ms);
+        let stomps = self.step_movement(dt, now_ms);
         // (shooter, victim, vessel, amount) damage applications this tick
         let mut hits: Vec<(String, String, String, i64)> = Vec::new();
+        // hard landings crush whoever is underneath
+        for (stomper, impact, at) in stomps {
+            let damage = (((impact - STOMP_MIN_SPEED) * STOMP_DMG_PER_SPEED) as i64).min(150);
+            if damage <= 0 {
+                continue;
+            }
+            for other in self.mechs.values() {
+                if other.id == stomper || !other.alive {
+                    continue;
+                }
+                let close = (other.pos.x - at.x).abs() < STOMP_RADIUS
+                    && (other.pos.z - at.z).abs() < STOMP_RADIUS
+                    && (other.pos.y - at.y).abs() < 3.0;
+                if !close {
+                    continue;
+                }
+                // the stomp lands on the victim's topmost vessel
+                if let Some(vessel) = other
+                    .vessel_hp
+                    .keys()
+                    .max_by(|a, b| {
+                        let ya = other.vessel_aabb(a).max.y;
+                        let yb = other.vessel_aabb(b).max.y;
+                        ya.partial_cmp(&yb).unwrap()
+                    })
+                    .cloned()
+                {
+                    hits.push((stomper.clone(), other.id.clone(), vessel, damage));
+                }
+            }
+        }
         self.step_fire(now_ms, &mut hits);
         self.step_projectiles(dt, &mut hits);
         self.apply_damage(hits, now_ms, &mut facts);
@@ -478,7 +513,9 @@ impl World {
             .fold(0.0, f64::max)
     }
 
-    fn step_movement(&mut self, dt: f64, now_ms: u64) {
+    fn step_movement(&mut self, dt: f64, now_ms: u64) -> Vec<(String, f64, Vec3)> {
+        // (stomper, impact speed, landing spot) for hard landings this tick
+        let mut stomps: Vec<(String, f64, Vec3)> = Vec::new();
         let obstacles = self.obstacles.clone();
         for m in self.mechs.values_mut() {
             if !m.alive {
@@ -510,9 +547,19 @@ impl World {
             if m.input.jump && grounded && can_jump {
                 m.vy = JUMP_IMPULSE;
             }
-            if m.input.jet && m.energy > 0.0 {
+            // relighting demands recovery AND a released trigger — no
+            // pulse-hovering by just holding space through burn-out
+            if m.jet_locked && m.energy >= JET_RECOVER && !m.input.jet {
+                m.jet_locked = false;
+            }
+            if m.input.jet && !m.jet_locked && m.energy > 0.0 {
                 m.vy = (m.vy + JET_ACCEL * dt).min(JET_MAX_RISE);
                 m.energy = (m.energy - JET_DRAIN * dt).max(0.0);
+                // burning to zero cuts the jets until the battery recovers —
+                // otherwise the regen trickle would let you hover forever at 0
+                if m.energy <= 0.0 {
+                    m.jet_locked = true;
+                }
             } else if !grounded {
                 m.vy -= GRAVITY * dt;
             }
@@ -539,14 +586,19 @@ impl World {
             // land on whatever is now underneath
             let ground = Self::ground_y(&obstacles, m.pos.x, m.pos.z, m.pos.y.max(ground));
             if m.pos.y <= ground {
+                let impact = -m.vy;
                 m.pos.y = ground;
                 m.vy = 0.0;
+                if impact > STOMP_MIN_SPEED {
+                    stomps.push((m.id.clone(), impact, m.pos));
+                }
             }
             m.dash_vel = m.dash_vel.scale(DASH_DECAY);
             if m.dash_vel.len() < 0.1 {
                 m.dash_vel = Vec3::default();
             }
         }
+        stomps
     }
 
     fn aim_dir(yaw: f64, pitch: f64) -> Vec3 {
@@ -1386,6 +1438,96 @@ mod tests {
         let m = w.mech("a").unwrap();
         assert_eq!(m.energy_max, 150.0);
         assert_eq!(m.energy, 150.0);
+    }
+
+    #[test]
+    fn burned_out_jets_cut_and_you_fall_even_holding_the_trigger() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut inp = input(0.0, 0.0);
+        inp.jet = true;
+        // hold the trigger well past burn-out (100 energy / 20 net drain = 5s)
+        let mut max_y = 0.0f64;
+        let mut burned_out = false;
+        let mut fell_to_floor_after_burnout = false;
+        for _ in 0..400 {
+            tick(&mut w, "a", inp);
+            let m = w.mech("a").unwrap();
+            max_y = max_y.max(m.pos.y);
+            if m.jet_locked {
+                burned_out = true;
+            }
+            if burned_out && m.pos.y <= 0.0 {
+                fell_to_floor_after_burnout = true;
+                break;
+            }
+        }
+        assert!(max_y > 5.0, "jets lifted first, max_y = {max_y}");
+        assert!(burned_out, "battery must burn out under continuous thrust");
+        assert!(fell_to_floor_after_burnout, "must fall while still holding jet");
+    }
+
+    #[test]
+    fn jets_relight_after_recovery() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut jet = input(0.0, 0.0);
+        jet.jet = true;
+        for _ in 0..400 {
+            tick(&mut w, "a", jet);
+            if w.mech("a").unwrap().jet_locked {
+                break; // burned out
+            }
+        }
+        assert!(w.mech("a").unwrap().jet_locked);
+        // idle until the battery recovers past the relight threshold
+        for _ in 0..80 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert!(!w.mech("a").unwrap().jet_locked);
+        tick(&mut w, "a", jet);
+        assert!(w.mech("a").unwrap().pos.y > 0.0, "jets fire again after recovery");
+    }
+
+    #[test]
+    fn hard_landing_stomps_the_mech_underneath() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        spawn(&mut w, "b", "tracked", &[], (0.0, 0.0)); // same spot, underneath
+        // ride the jets up, then cut them and drop
+        let mut jet = input(0.0, 0.0);
+        jet.jet = true;
+        for _ in 0..40 {
+            tick(&mut w, "a", jet);
+        }
+        assert!(w.mech("a").unwrap().pos.y > 8.0);
+        let mut stomped = false;
+        for _ in 0..60 {
+            let facts = tick(&mut w, "a", input(0.0, 0.0));
+            if facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { shooter, victim, .. } if shooter == "a" && victim == "b")) {
+                stomped = true;
+                break;
+            }
+        }
+        assert!(stomped, "falling onto b must damage it");
+        assert_eq!(w.mech("a").unwrap().pos.y, 0.0);
+    }
+
+    #[test]
+    fn soft_landings_do_not_stomp() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        spawn(&mut w, "b", "tracked", &[], (0.0, 0.0));
+        let mut jump = input(0.0, 0.0);
+        jump.jump = true;
+        let mut any_damage = false;
+        tick(&mut w, "a", jump);
+        for _ in 0..30 {
+            let facts = tick(&mut w, "a", input(0.0, 0.0));
+            any_damage |= facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { .. }));
+        }
+        assert_eq!(w.mech("a").unwrap().pos.y, 0.0);
+        assert!(!any_damage, "a plain jump landing must not stomp");
     }
 
     #[test]
