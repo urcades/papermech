@@ -5,9 +5,10 @@ import * as THREE from "three";
 import type { Body } from "paperdoll";
 
 import { MechMirror } from "./damage";
+import { Fx } from "./fx";
 import { Garage } from "./garage";
 import { type ChassisKind, type GarageConfig } from "./mech";
-import { CORE_HEIGHT, compileMesh } from "./mesh";
+import { CORE_HEIGHT, compileMesh, vesselBox } from "./mesh";
 import { Inventory } from "./inventory";
 import { Net } from "./net";
 import { salvageableIds } from "./salvage";
@@ -201,6 +202,14 @@ export class Game {
           this.snapshots.push({ at: performance.now(), snap: msg });
           if (this.snapshots.length > 40) this.snapshots.shift();
           for (const t of msg.tracers ?? []) this.spawnTracer(t);
+          // a projectile that vanished without a successor nearby detonated
+          for (const prev of this.prevProjectiles) {
+            const survived = (msg.projectiles ?? []).some(
+              (p) => Math.hypot(p.pos.x - prev.x, p.pos.y - prev.y, p.pos.z - prev.z) < 4,
+            );
+            if (!survived) this.fx.explosion(new THREE.Vector3(prev.x, prev.y, prev.z), 2);
+          }
+          this.prevProjectiles = (msg.projectiles ?? []).map((p) => ({ ...p.pos }));
           const me = this.playerId ? msg.mechs.find((m) => m.id === this.playerId) : undefined;
           if (me) {
             this.nearbyIds = this.mirror
@@ -280,6 +289,8 @@ export class Game {
         setTimeout(() => this.garage.show("MECH DESTROYED — rebuild and redeploy"), 900);
       }
     }
+    if ("kill" in fact) this.explodeAt(fact.kill.victim, 3);
+    if ("part_destroyed" in fact) this.explodeAt(fact.part_destroyed.victim, 1.2, fact.part_destroyed.vessel);
     if ("kill" in fact) this.flashFeed(`${fact.kill.killer} destroyed ${fact.kill.victim}`);
     if ("part_destroyed" in fact)
       this.flashFeed(`${fact.part_destroyed.by} blew ${fact.part_destroyed.victim}'s ${fact.part_destroyed.vessel} off`);
@@ -558,6 +569,41 @@ export class Game {
     return { ...b.snap, mechs };
   }
 
+  private explodeAt(mechId: string, size: number, vessel?: string): void {
+    const snap = this.snapshots[this.snapshots.length - 1]?.snap;
+    const m = snap?.mechs.find((x) => x.id === mechId);
+    if (!m) return;
+    const off = vessel ? vesselBox(vessel, m.chassis as ChassisKind) : { x: 0, y: CORE_HEIGHT[m.chassis as ChassisKind] ?? 3, z: 0 };
+    this.fx.explosion(new THREE.Vector3(m.pos.x + off.x, m.pos.y + off.y, m.pos.z + off.z), size);
+  }
+
+  /** Base HP per vessel name — VFX thresholds only, armor ignored. */
+  private static BASE_HP: Record<string, number> = {
+    core: 300, "arm-l": 100, "arm-r": 100, head: 80, pack: 100, treads: 400,
+    "leg-l": 150, "leg-r": 150, "leg-fl": 100, "leg-fr": 100, "leg-bl": 100, "leg-br": 100,
+  };
+
+  /** Hurt vessels smoke; badly hurt ones arc with electricity. */
+  private emitDamageAmbience(now: number): void {
+    if (now - this.lastEmberAt < 140) return;
+    this.lastEmberAt = now;
+    const snap = this.snapshots[this.snapshots.length - 1]?.snap;
+    if (!snap) return;
+    for (const m of snap.mechs) {
+      if (!m.alive) continue;
+      for (const [vessel, hp] of Object.entries(m.parts)) {
+        const base = Game.BASE_HP[vessel];
+        if (!base) continue;
+        const frac = hp / base;
+        if (frac >= 0.45) continue;
+        const b = vesselBox(vessel, m.chassis as ChassisKind);
+        const at = new THREE.Vector3(m.pos.x + b.x, m.pos.y + b.y, m.pos.z + b.z);
+        if (Math.random() < 0.55) this.fx.smokePuff(at, 0.32);
+        if (frac < 0.22 && Math.random() < 0.5) this.fx.crackle(at);
+      }
+    }
+  }
+
   private refreshInventory(): void {
     if (!this.mirror || !this.playerId) return;
     const snap = this.snapshots[this.snapshots.length - 1]?.snap;
@@ -594,6 +640,10 @@ export class Game {
     }
   }
 
+  private fx = new Fx(this.scene);
+  private prevProjectiles: { x: number; y: number; z: number }[] = [];
+  private lastEmberAt = 0;
+
   private projectileMeshes: THREE.Mesh[] = [];
   private effects: { obj: THREE.Object3D; until: number; mat: THREE.Material }[] = [];
 
@@ -615,6 +665,10 @@ export class Game {
     beam.lookAt(to);
     this.scene.add(beam);
     this.effects.push({ obj: beam, until: performance.now() + style.ttl, mat: beamMat });
+    if (t.kind !== "blade" && t.kind !== "laser") this.fx.casing(from);
+    // a beam that stopped short of max range hit something solid — building,
+    // floor, or mech — so it leaves a scorch there
+    if (t.kind !== "blade" && len < 480) this.fx.impactMark(to, t.kind === "laser");
     if (t.hit) {
       const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffaa33, transparent: true, opacity: 1 });
       const spark = new THREE.Mesh(new THREE.SphereGeometry(0.55, 6, 4), sparkMat);
@@ -637,8 +691,15 @@ export class Game {
     });
   }
 
+  private lastFrameAt = performance.now();
+
   private loop = (): void => {
     requestAnimationFrame(this.loop);
+    const now = performance.now();
+    const dt = Math.min(0.1, (now - this.lastFrameAt) / 1000);
+    this.lastFrameAt = now;
+    this.fx.update(dt);
+    this.emitDamageAmbience(now);
     this.cullEffects();
     const snap = this.interpolated();
     if (snap) this.renderWorld(snap);
