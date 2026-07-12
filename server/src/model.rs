@@ -1,0 +1,173 @@
+//! Data shapes and constants. No logic lives here.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const TICK_MS: u64 = 50;
+pub const ARENA_HALF: f64 = 60.0;
+pub const BUDGET: i64 = 1000;
+pub const CORE_HP: i64 = 300;
+pub const WEAPON_VESSEL_HP: i64 = 100;
+pub const ARMOR_PLATE_COST: i64 = 50;
+pub const ARMOR_PLATE_HP: i64 = 50;
+pub const ARMOR_MAX_PER_VESSEL: usize = 4;
+pub const MAX_PLAYERS: usize = 4;
+pub const KILL_FEED_LEN: usize = 8;
+
+pub const DASH_IMPULSE: f64 = 25.0;
+pub const DASH_COOLDOWN_MS: u64 = 2000;
+
+/// The one durable fact type flowing through the fold pipeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Fact {
+    Damage { event_id: u64, shooter: String, victim: String, vessel: String, amount: i64, at_ms: u64 },
+    PartDestroyed { event_id: u64, victim: String, vessel: String, by: String, at_ms: u64 },
+    Kill { event_id: u64, killer: String, victim: String, at_ms: u64 },
+    Spawn { event_id: u64, player: String, at_ms: u64 },
+    Despawn { event_id: u64, player: String, at_ms: u64 },
+}
+
+impl Fact {
+    pub fn event_id(&self) -> u64 {
+        match self {
+            Fact::Damage { event_id, .. }
+            | Fact::PartDestroyed { event_id, .. }
+            | Fact::Kill { event_id, .. }
+            | Fact::Spawn { event_id, .. }
+            | Fact::Despawn { event_id, .. } => *event_id,
+        }
+    }
+}
+
+/// Per-frame input from a client. Fields clamped by the sim, not trusted.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct InputState {
+    pub throttle: f64,
+    pub strafe: f64,
+    pub turn: f64,
+    pub pitch: f64,
+    pub dash: bool,
+    pub fire: [bool; 2],
+}
+
+/// Commands arriving over the wire. `Tick` is produced only by the server's
+/// timer task, so it is excluded from deserialization.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WireCmd {
+    Join { name: String, body: serde_json::Value },
+    Input {
+        seq: u64,
+        #[serde(flatten)]
+        input: InputState,
+    },
+    Respawn { body: serde_json::Value },
+}
+
+/// Commands entering the ingest thread: wire commands stamped with the
+/// originating player slot, plus the internal tick.
+#[derive(Debug, Clone)]
+pub enum Cmd {
+    Wire { conn_id: u64, cmd: WireCmd },
+    Disconnect { conn_id: u64 },
+    Tick { now_ms: u64 },
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MechView {
+    pub id: String,
+    pub name: String,
+    pub pos: Vec3,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub vel: Vec3,
+    pub parts: BTreeMap<String, i64>,
+    pub alive: bool,
+    pub chassis: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectileView {
+    pub pos: Vec3,
+    pub vel: Vec3,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Snapshot {
+    pub now_ms: u64,
+    pub mechs: Vec<MechView>,
+    pub projectiles: Vec<ProjectileView>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GameStateView {
+    pub scoreboard: Vec<ScoreRow>,
+    pub kill_feed: Vec<Fact>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ScoreRow {
+    pub player: String,
+    pub kills: i64,
+    pub deaths: i64,
+    pub damage_dealt: i64,
+    pub parts_lost: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Welcome { player_id: String },
+    Snapshot(Snapshot),
+    Event { facts: Vec<Fact> },
+    Gamestate(GameStateView),
+    Reject { reason: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fact_serde_roundtrip_every_variant() {
+        let facts = vec![
+            Fact::Damage { event_id: 1, shooter: "a".into(), victim: "b".into(), vessel: "leg-l".into(), amount: 8, at_ms: 10 },
+            Fact::PartDestroyed { event_id: 2, victim: "b".into(), vessel: "leg-l".into(), by: "a".into(), at_ms: 20 },
+            Fact::Kill { event_id: 3, killer: "a".into(), victim: "b".into(), at_ms: 30 },
+            Fact::Spawn { event_id: 4, player: "a".into(), at_ms: 40 },
+            Fact::Despawn { event_id: 5, player: "a".into(), at_ms: 50 },
+        ];
+        for f in facts {
+            let json = serde_json::to_string(&f).unwrap();
+            let back: Fact = serde_json::from_str(&json).unwrap();
+            assert_eq!(f, back);
+        }
+    }
+
+    #[test]
+    fn commands_decode_from_wire_json() {
+        let join = r#"{"type":"join","name":"ed","body":{"root":"core","vessels":{}}}"#;
+        let input = r#"{"type":"input","seq":1,"throttle":1.0,"strafe":0.0,"turn":-0.02,"pitch":0.01,"dash":false,"fire":[true,false]}"#;
+        let respawn = r#"{"type":"respawn","body":{"root":"core","vessels":{}}}"#;
+        assert!(matches!(serde_json::from_str::<WireCmd>(join).unwrap(), WireCmd::Join { .. }));
+        assert!(matches!(serde_json::from_str::<WireCmd>(input).unwrap(), WireCmd::Input { seq: 1, .. }));
+        assert!(matches!(serde_json::from_str::<WireCmd>(respawn).unwrap(), WireCmd::Respawn { .. }));
+        // tick is server-internal, never wire-constructible
+        assert!(serde_json::from_str::<WireCmd>(r#"{"type":"tick","now_ms":0}"#).is_err());
+    }
+
+    #[test]
+    fn server_msg_serializes_tagged() {
+        let msg = ServerMsg::Reject { reason: "over budget".into() };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert!(json.contains(r#""type":"reject""#));
+    }
+}
