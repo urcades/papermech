@@ -39,7 +39,9 @@ pub const JET_ACCEL: f64 = 40.0;
 pub const JET_MAX_RISE: f64 = 8.0;
 pub const JUMP_IMPULSE: f64 = 10.0;
 pub const GRAVITY: f64 = 25.0;
-pub const CEILING: f64 = 40.0;
+pub const CEILING: f64 = 120.0;
+/// Inputs older than this are zeroed — a silent client stops acting.
+pub const INPUT_STALE_MS: u64 = 2000;
 pub const BLADE_COST: f64 = 15.0;
 pub const BLADE_RANGE: f64 = 4.5;
 pub const BLADE_ARC_DEG: f64 = 60.0;

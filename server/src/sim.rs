@@ -8,7 +8,7 @@ use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
     BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE, ENERGY_CAP,
     ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE,
-    JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS,
+    INPUT_STALE_MS, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS,
     POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS,
     TracerView, Vec3, WEAPON_VESSEL_HP,
 };
@@ -110,6 +110,7 @@ pub struct Mech {
     /// ms of laser charge accumulated per slot while the trigger is held
     pub charge_ms: [f64; 2],
     input: InputState,
+    input_at_ms: u64,
     dash_vel: Vec3,
     next_dash_ms: u64,
     next_fire_ms: [u64; 2],
@@ -221,22 +222,48 @@ pub struct World {
     next_event_id: u64,
 }
 
-/// The fixed arena obstacle set: a few boxes and a central block.
+/// The city: one authored table, mirrored verbatim in client game.ts
+/// (CITY). Tuples are (x, y-center, z, hx, hy, hz).
+pub const CITY: &[(f64, f64, f64, f64, f64, f64)] = &[
+    (14.0, 11.0, 14.0, 5.0, 11.0, 5.0),
+    (-14.0, 14.0, 14.0, 5.0, 14.0, 5.0),
+    (14.0, 9.0, -14.0, 5.0, 9.0, 5.0),
+    (-14.0, 12.0, -14.0, 5.0, 12.0, 5.0),
+    (0.0, 27.0, 34.0, 8.0, 27.0, 6.0),
+    (18.0, 6.0, 32.0, 4.0, 6.0, 4.0),
+    (30.0, 16.0, 40.0, 6.0, 16.0, 5.0),
+    (-18.0, 4.0, 32.0, 4.0, 4.0, 4.0),
+    (-32.0, 20.0, 38.0, 6.0, 20.0, 5.0),
+    (0.0, 24.0, -34.0, 8.0, 24.0, 6.0),
+    (22.0, 8.0, -34.0, 5.0, 8.0, 5.0),
+    (-22.0, 13.0, -36.0, 5.0, 13.0, 4.0),
+    (38.0, 18.0, -40.0, 4.0, 18.0, 4.0),
+    (-36.0, 5.0, -40.0, 5.0, 5.0, 5.0),
+    (36.0, 22.0, 0.0, 6.0, 22.0, 8.0),
+    (34.0, 7.0, 18.0, 4.0, 7.0, 4.0),
+    (44.0, 10.0, -16.0, 4.0, 10.0, 4.0),
+    (-36.0, 25.0, 0.0, 6.0, 25.0, 8.0),
+    (-34.0, 9.0, 18.0, 4.0, 9.0, 4.0),
+    (-44.0, 6.0, -16.0, 4.0, 6.0, 4.0),
+    (8.0, 4.0, 26.0, 3.0, 4.0, 3.0),
+    (24.0, 11.0, 26.0, 3.0, 11.0, 3.0),
+    (-26.0, 10.0, 28.0, 3.0, 10.0, 3.0),
+    (28.0, 6.0, -24.0, 3.0, 6.0, 3.0),
+    (-28.0, 9.0, -26.0, 3.0, 9.0, 3.0),
+    (44.0, 5.0, 34.0, 3.0, 5.0, 3.0),
+    (-44.0, 7.0, 36.0, 3.0, 7.0, 3.0),
+    (46.0, 8.0, -30.0, 3.0, 8.0, 3.0),
+    (14.0, 20.5, 0.0, 2.0, 0.5, 10.0),
+    (-14.0, 23.5, 0.0, 2.0, 0.5, 10.0),
+    (0.0, 30.5, 0.0, 12.0, 0.5, 2.0),
+];
+
 pub fn arena_obstacles() -> Vec<Aabb> {
-    let block = |x: f64, z: f64, hx: f64, hy: f64, hz: f64| {
-        Aabb::centered(Vec3::new(x, hy, z), Vec3::new(hx, hy, hz))
-    };
-    vec![
-        block(0.0, 0.0, 6.0, 4.0, 6.0),
-        block(30.0, 30.0, 4.0, 3.0, 4.0),
-        block(-30.0, 30.0, 4.0, 3.0, 4.0),
-        block(30.0, -30.0, 4.0, 3.0, 4.0),
-        block(-30.0, -30.0, 4.0, 3.0, 4.0),
-        block(0.0, 45.0, 10.0, 2.5, 3.0),
-        block(0.0, -45.0, 10.0, 2.5, 3.0),
-        block(45.0, 0.0, 3.0, 2.5, 10.0),
-        block(-45.0, 0.0, 3.0, 2.5, 10.0),
-    ]
+    CITY.iter()
+        .map(|&(x, yc, z, hx, hy, hz)| {
+            Aabb::centered(Vec3::new(x, yc, z), Vec3::new(hx, hy, hz))
+        })
+        .collect()
 }
 
 impl World {
@@ -419,6 +446,7 @@ impl World {
                 jet_locked: false,
                 charge_ms: [0.0, 0.0],
                 input: InputState::default(),
+                input_at_ms: u64::MAX, // fresh spawn: nothing stale yet
                 dash_vel: Vec3::default(),
                 next_dash_ms: 0,
                 next_fire_ms: [0, 0],
@@ -432,6 +460,7 @@ impl World {
 
     pub fn set_input(&mut self, id: &str, input: InputState) {
         if let Some(m) = self.mechs.get_mut(id) {
+            m.input_at_ms = self.now_ms;
             m.input = InputState {
                 throttle: input.throttle.clamp(-1.0, 1.0),
                 strafe: input.strafe.clamp(-1.0, 1.0),
@@ -524,6 +553,11 @@ impl World {
             }
             // shared battery regenerates constantly; drains stack on top
             m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
+            // a client that stopped talking stops acting: zombie connections
+            // must not keep firing or thrusting on their last packet
+            if m.input_at_ms != u64::MAX && now_ms > m.input_at_ms + INPUT_STALE_MS {
+                m.input = InputState::default();
+            }
             m.yaw += m.input.turn;
             m.pitch = m.input.pitch;
             let speed = m.spec.chassis.speed(&m.vessel_hp.keys().cloned().collect());
@@ -573,7 +607,9 @@ impl World {
             // per-axis obstacle rejection — but only obstacles taller than
             // the mech's feet block it; airborne mechs clear low cover
             let blocks = |o: &Aabb, x: f64, z: f64, y: f64| {
-                o.contains_xz(x, z, MECH_RADIUS) && o.max.y > y + 0.3
+                o.contains_xz(x, z, MECH_RADIUS)
+                    && o.max.y > y + 0.3       // tall enough to matter
+                    && o.min.y < y + 3.5       // low enough to hit the hull
             };
             if obstacles.iter().any(|o| blocks(o, nx, m.pos.z, m.pos.y)) {
                 nx = m.pos.x;
@@ -1528,6 +1564,53 @@ mod tests {
         }
         assert_eq!(w.mech("a").unwrap().pos.y, 0.0);
         assert!(!any_damage, "a plain jump landing must not stomp");
+    }
+
+    #[test]
+    fn catwalks_allow_underpass_and_carry_rooftop_traffic() {
+        // elevated deck: top at 21, underside at 20
+        let deck = Aabb::centered(Vec3::new(0.0, 20.5, 10.0), Vec3::new(2.0, 0.5, 10.0));
+        let mut w = World::new(vec![deck]);
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        // walk straight under it at street level
+        for _ in 0..40 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().pos.z > 12.0, "must walk under the deck, z = {}", w.mech("a").unwrap().pos.z);
+        // drop a mech onto the deck: it should land on top, not fall through
+        let mut w2 = World::new(vec![deck]);
+        spawn(&mut w2, "b", "biped", &[], (0.0, 10.0));
+        let mut jet = input(0.0, 0.0);
+        jet.jet = true;
+        for _ in 0..60 {
+            tick(&mut w2, "b", jet); // climb above deck height
+        }
+        assert!(w2.mech("b").unwrap().pos.y > 21.0);
+        for _ in 0..80 {
+            tick(&mut w2, "b", input(0.0, 0.0)); // cut jets, fall
+        }
+        assert_eq!(w2.mech("b").unwrap().pos.y, 21.0, "must land on the catwalk");
+    }
+
+    #[test]
+    fn stale_inputs_expire() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["mg"], (0.0, 0.0));
+        let mut inp = input(1.0, 0.0);
+        inp.fire = [true, false];
+        w.set_input("a", inp); // one packet, then silence
+        w.step(w.now_ms + 50);
+        let moved_z = w.mech("a").unwrap().pos.z;
+        assert!(moved_z > 0.0);
+        // 3s of silence: input expires, mech coasts to a stop and stops firing
+        for _ in 0..60 {
+            w.step(w.now_ms + 50);
+        }
+        let z1 = w.mech("a").unwrap().pos.z;
+        w.step(w.now_ms + 50);
+        assert_eq!(w.mech("a").unwrap().pos.z, z1, "stale throttle must expire");
+        w.step(w.now_ms + 150);
+        assert!(w.take_tracers().is_empty(), "stale fire must expire");
     }
 
     #[test]

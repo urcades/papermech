@@ -19,17 +19,39 @@ const INTERP_DELAY_MS = 100;
 const PIXELATE = 0.35; // render-target scale: the PS1 crunch
 const TINTS = [0xff8844, 0x44aaff, 0x66dd66, 0xdd66dd];
 
-// mirrors sim.rs arena_obstacles()
-const OBSTACLES: [number, number, number, number, number][] = [
-  [0, 0, 6, 4, 6],
-  [30, 30, 4, 3, 4],
-  [-30, 30, 4, 3, 4],
-  [30, -30, 4, 3, 4],
-  [-30, -30, 4, 3, 4],
-  [0, 45, 10, 2.5, 3],
-  [0, -45, 10, 2.5, 3],
-  [45, 0, 3, 2.5, 10],
-  [-45, 0, 3, 2.5, 10],
+// mirrors sim.rs CITY verbatim: (x, y-center, z, hx, hy, hz)
+const CITY: [number, number, number, number, number, number][] = [
+  [14, 11.0, 14, 5, 11.0, 5],
+  [-14, 14.0, 14, 5, 14.0, 5],
+  [14, 9.0, -14, 5, 9.0, 5],
+  [-14, 12.0, -14, 5, 12.0, 5],
+  [0, 27.0, 34, 8, 27.0, 6],
+  [18, 6.0, 32, 4, 6.0, 4],
+  [30, 16.0, 40, 6, 16.0, 5],
+  [-18, 4.0, 32, 4, 4.0, 4],
+  [-32, 20.0, 38, 6, 20.0, 5],
+  [0, 24.0, -34, 8, 24.0, 6],
+  [22, 8.0, -34, 5, 8.0, 5],
+  [-22, 13.0, -36, 5, 13.0, 4],
+  [38, 18.0, -40, 4, 18.0, 4],
+  [-36, 5.0, -40, 5, 5.0, 5],
+  [36, 22.0, 0, 6, 22.0, 8],
+  [34, 7.0, 18, 4, 7.0, 4],
+  [44, 10.0, -16, 4, 10.0, 4],
+  [-36, 25.0, 0, 6, 25.0, 8],
+  [-34, 9.0, 18, 4, 9.0, 4],
+  [-44, 6.0, -16, 4, 6.0, 4],
+  [8, 4.0, 26, 3, 4.0, 3],
+  [24, 11.0, 26, 3, 11.0, 3],
+  [-26, 10.0, 28, 3, 10.0, 3],
+  [28, 6.0, -24, 3, 6.0, 3],
+  [-28, 9.0, -26, 3, 9.0, 3],
+  [44, 5.0, 34, 3, 5.0, 3],
+  [-44, 7.0, 36, 3, 7.0, 3],
+  [46, 8.0, -30, 3, 8.0, 3],
+  [14, 20.5, 0, 2, 0.5, 10],
+  [-14, 23.5, 0, 2, 0.5, 10],
+  [0, 30.5, 0, 12, 0.5, 2],
 ];
 
 type TimedSnapshot = { at: number; snap: Snapshot };
@@ -91,7 +113,7 @@ function pseudoBodyFrom(view: MechView): Body {
 
 export class Game {
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(75, 1, 0.1, 300);
+  private camera = new THREE.PerspectiveCamera(75, 1, 0.1, 500);
   private renderer: THREE.WebGLRenderer;
   private target: THREE.WebGLRenderTarget;
   private screenScene = new THREE.Scene();
@@ -369,7 +391,7 @@ export class Game {
 
   private buildArena(): void {
     this.scene.background = new THREE.Color(0x1a1420);
-    this.scene.fog = new THREE.Fog(0x1a1420, 40, 160);
+    this.scene.fog = new THREE.Fog(0x1a1420, 50, 260);
     const sun = new THREE.DirectionalLight(0xfff2dd, 3.2);
     sun.position.set(30, 60, 20);
     this.scene.add(sun, new THREE.AmbientLight(0x9988bb, 2.4));
@@ -384,11 +406,23 @@ export class Game {
     (grid.material as THREE.Material).opacity = 0.6;
     this.scene.add(grid);
 
-    const obsMat = new THREE.MeshLambertMaterial({ color: 0x7a6a8a, flatShading: true });
-    for (const [x, z, hx, hy, hz] of OBSTACLES) {
-      const box = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), obsMat);
-      box.position.set(x, hy, z);
+    // building palette varies with height so the skyline reads at a glance
+    const shades = [0x554a66, 0x6a5a7a, 0x8a7a9a, 0x4a4156].map(
+      (color) => new THREE.MeshLambertMaterial({ color, flatShading: true }),
+    );
+    const deckMat = new THREE.MeshLambertMaterial({ color: 0x8a7a55, flatShading: true });
+    for (const [x, yc, z, hx, hy, hz] of CITY) {
+      const isDeck = hy <= 0.5;
+      const mat = isDeck ? deckMat : shades[Math.min(3, Math.floor((hy * 2) / 18))];
+      const box = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), mat);
+      box.position.set(x, yc, z);
       this.scene.add(box);
+      if (!isDeck) {
+        // a lighter parapet slab makes rooftops readable from below
+        const cap = new THREE.Mesh(new THREE.BoxGeometry(hx * 2 + 0.4, 0.5, hz * 2 + 0.4), deckMat);
+        cap.position.set(x, yc + hy + 0.25, z);
+        this.scene.add(cap);
+      }
     }
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
     for (const [x, z, w, d] of [
@@ -397,8 +431,8 @@ export class Game {
       [-ARENA_HALF - 1, 0, 2, ARENA_HALF * 2 + 4],
       [ARENA_HALF + 1, 0, 2, ARENA_HALF * 2 + 4],
     ]) {
-      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 12, d), wallMat);
-      wall.position.set(x, 6, z);
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 60, d), wallMat);
+      wall.position.set(x, 30, z);
       this.scene.add(wall);
     }
   }
