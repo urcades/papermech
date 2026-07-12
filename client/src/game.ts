@@ -1,0 +1,396 @@
+// Render loop, input, interpolation, HUD. Glue only — every rule lives
+// server-side or in the pure modules (mech/profiles/damage/mesh).
+
+import * as THREE from "three";
+import type { Body } from "paperdoll";
+
+import { MechMirror } from "./damage";
+import { Garage } from "./garage";
+import { type ChassisKind } from "./mech";
+import { CORE_HEIGHT, compileMesh } from "./mesh";
+import { Net } from "./net";
+import { statusLines } from "./profiles";
+import type { Fact, GameStateView, InputState, MechView, Snapshot } from "./protocol";
+
+const ARENA_HALF = 60;
+const INTERP_DELAY_MS = 100;
+const PIXELATE = 0.35; // render-target scale: the PS1 crunch
+const TINTS = [0xff8844, 0x44aaff, 0x66dd66, 0xdd66dd];
+
+// mirrors sim.rs arena_obstacles()
+const OBSTACLES: [number, number, number, number, number][] = [
+  [0, 0, 6, 4, 6],
+  [30, 30, 4, 3, 4],
+  [-30, 30, 4, 3, 4],
+  [30, -30, 4, 3, 4],
+  [-30, -30, 4, 3, 4],
+  [0, 45, 10, 2.5, 3],
+  [0, -45, 10, 2.5, 3],
+  [45, 0, 3, 2.5, 10],
+  [-45, 0, 3, 2.5, 10],
+];
+
+type TimedSnapshot = { at: number; snap: Snapshot };
+
+class RemoteMech {
+  group: THREE.Group;
+  private vesselKey = "";
+
+  constructor(private scene: THREE.Scene, private tint: number) {
+    this.group = new THREE.Group();
+    scene.add(this.group);
+  }
+
+  /** Rebuild geometry only when the vessel set changes (i.e. a part fell off). */
+  sync(view: MechView): void {
+    const key = `${view.chassis}:${Object.keys(view.parts).sort().join(",")}:${view.alive}`;
+    if (key !== this.vesselKey) {
+      this.vesselKey = key;
+      this.scene.remove(this.group);
+      const pseudoBody = pseudoBodyFrom(view);
+      this.group = compileMesh(pseudoBody, view.chassis as ChassisKind, view.alive ? this.tint : 0x333333);
+      this.scene.add(this.group);
+    }
+  }
+
+  dispose(): void {
+    this.scene.remove(this.group);
+  }
+}
+
+/** Remote mechs ship as vessel-HP maps; rebuild a render-only pseudo-body. */
+function pseudoBodyFrom(view: MechView): Body {
+  const vessels: Record<string, { contains?: { kind: string; type: string; id: string }[] }> = {};
+  for (const v of Object.keys(view.parts)) {
+    // arm vessels only exist while their weapon is mounted, so a barrel is right
+    vessels[v] = v.startsWith("arm-")
+      ? { contains: [{ kind: "weapon", type: "mounted", id: `${v}-w` }] }
+      : {};
+  }
+  if (view.chassis === "biped" || view.chassis === "quad") vessels["hips"] = {};
+  if (view.chassis === "quad") vessels["rear"] = {};
+  return { root: "core", vessels } as Body;
+}
+
+export class Game {
+  private scene = new THREE.Scene();
+  private camera = new THREE.PerspectiveCamera(75, 1, 0.1, 300);
+  private renderer: THREE.WebGLRenderer;
+  private target: THREE.WebGLRenderTarget;
+  private screenScene = new THREE.Scene();
+  private screenCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+  private net!: Net;
+  private garage: Garage;
+  private playerId: string | null = null;
+  private myBody: Body | null = null;
+  private myChassis: ChassisKind = "biped";
+  private mirror: MechMirror | null = null;
+  private dead = false;
+
+  private snapshots: TimedSnapshot[] = [];
+  private remotes = new Map<string, RemoteMech>();
+  private yaw = 0;
+  private pitch = 0;
+  private keys = new Set<string>();
+  private fire: [boolean, boolean] = [false, false];
+  private dash = false;
+
+  private hud: HTMLElement;
+  private feed: HTMLElement;
+  private board: HTMLElement;
+
+  constructor(private container: HTMLElement) {
+    this.renderer = new THREE.WebGLRenderer({ antialias: false });
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    container.appendChild(this.renderer.domElement);
+    this.target = new THREE.WebGLRenderTarget(
+      Math.floor(window.innerWidth * PIXELATE),
+      Math.floor(window.innerHeight * PIXELATE),
+    );
+    this.target.texture.minFilter = THREE.NearestFilter;
+    this.target.texture.magFilter = THREE.NearestFilter;
+    const quad = new THREE.Mesh(
+      new THREE.PlaneGeometry(2, 2),
+      new THREE.MeshBasicMaterial({ map: this.target.texture }),
+    );
+    this.screenScene.add(quad);
+
+    this.buildArena();
+    this.hud = document.getElementById("hud")!;
+    this.feed = document.getElementById("feed")!;
+    this.board = document.getElementById("board")!;
+    this.garage = new Garage(document.getElementById("garage")!);
+    this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis);
+    this.bindInput();
+    this.connect();
+    this.loop();
+    setInterval(() => this.pushInput(), 33);
+    window.addEventListener("resize", () => this.onResize());
+  }
+
+  private connect(): void {
+    const url = `ws://${location.hostname}:3000/ws`;
+    this.net = new Net(url);
+    this.net.onMessage = (msg) => {
+      switch (msg.type) {
+        case "welcome":
+          this.playerId = msg.player_id;
+          this.garage.hide();
+          break;
+        case "reject":
+          this.garage.show(`server: ${msg.reason}`);
+          break;
+        case "snapshot":
+          this.snapshots.push({ at: performance.now(), snap: msg });
+          if (this.snapshots.length > 40) this.snapshots.shift();
+          break;
+        case "event":
+          for (const f of msg.facts) this.onFact(f);
+          break;
+        case "gamestate":
+          this.renderGamestate(msg);
+          break;
+      }
+    };
+    this.net.onClose = () => this.garage.show("connection lost — refresh to rejoin");
+  }
+
+  private deploy(body: Body, chassis: ChassisKind): void {
+    this.myBody = body;
+    this.myChassis = chassis;
+    this.mirror = new MechMirror(body);
+    if (this.playerId === null) {
+      const name = `pilot-${Math.floor(Math.random() * 1000)}`;
+      this.net.join(name, body);
+    } else {
+      this.net.respawn(body);
+    }
+    this.dead = false;
+    this.garage.hide();
+    this.renderer.domElement.requestPointerLock();
+  }
+
+  private onFact(fact: Fact): void {
+    if (!this.playerId || !this.mirror) return;
+    // own mech: run the full relay — patch, re-judge, HUD flips
+    const victimOf = (f: Fact): string | null =>
+      "part_destroyed" in f ? f.part_destroyed.victim : "kill" in f ? f.kill.victim : null;
+    if (victimOf(fact) === this.playerId) {
+      this.mirror.applyFact(fact);
+      if ("kill" in fact) {
+        this.dead = true;
+        document.exitPointerLock();
+        setTimeout(() => this.garage.show("MECH DESTROYED — rebuild and redeploy"), 900);
+      }
+    }
+    if ("kill" in fact) this.flashFeed(`${fact.kill.killer} destroyed ${fact.kill.victim}`);
+    if ("part_destroyed" in fact)
+      this.flashFeed(`${fact.part_destroyed.by} blew ${fact.part_destroyed.victim}'s ${fact.part_destroyed.vessel} off`);
+  }
+
+  private flashFeed(line: string): void {
+    const el = document.createElement("div");
+    el.textContent = line;
+    this.feed.prepend(el);
+    while (this.feed.children.length > 6) this.feed.lastChild?.remove();
+    setTimeout(() => el.remove(), 6000);
+  }
+
+  private renderGamestate(gs: GameStateView): void {
+    const rows = gs.scoreboard
+      .map((r) => `<tr><td>${r.player}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.damage_dealt}</td><td>${r.parts_lost}</td></tr>`)
+      .join("");
+    this.board.innerHTML = `<table><tr><th>pilot</th><th>K</th><th>D</th><th>dmg</th><th>parts lost</th></tr>${rows}</table>`;
+  }
+
+  private bindInput(): void {
+    const canvas = this.renderer.domElement;
+    canvas.addEventListener("click", () => {
+      if (this.playerId && !this.dead) canvas.requestPointerLock();
+    });
+    document.addEventListener("mousemove", (e) => {
+      if (document.pointerLockElement !== canvas) return;
+      this.yaw -= e.movementX * 0.0025;
+      this.pitch = Math.max(-1.3, Math.min(1.3, this.pitch - e.movementY * 0.0025));
+    });
+    document.addEventListener("keydown", (e) => {
+      this.keys.add(e.code);
+      if (e.code === "ShiftLeft") this.dash = true;
+    });
+    document.addEventListener("keyup", (e) => this.keys.delete(e.code));
+    document.addEventListener("mousedown", (e) => {
+      if (document.pointerLockElement !== canvas) return;
+      if (e.button === 0) this.fire[0] = true;
+      if (e.button === 2) this.fire[1] = true;
+    });
+    document.addEventListener("mouseup", (e) => {
+      if (e.button === 0) this.fire[0] = false;
+      if (e.button === 2) this.fire[1] = false;
+    });
+    document.addEventListener("contextmenu", (e) => e.preventDefault());
+  }
+
+  private pushInput(): void {
+    if (!this.playerId || this.dead) return;
+    const input: InputState = {
+      throttle: (this.keys.has("KeyW") ? 1 : 0) + (this.keys.has("KeyS") ? -1 : 0),
+      strafe: (this.keys.has("KeyD") ? 1 : 0) + (this.keys.has("KeyA") ? -1 : 0),
+      turn: 0,
+      pitch: this.pitch,
+      dash: this.dash,
+      fire: this.fire,
+    };
+    // mouse yaw is authoritative client-side intent; send as absolute turn delta
+    input.turn = this.pendingTurn();
+    this.dash = false;
+    this.net.sendInput(input);
+  }
+
+  private lastSentYaw = 0;
+  private pendingTurn(): number {
+    const d = this.yaw - this.lastSentYaw;
+    this.lastSentYaw = this.yaw;
+    return d;
+  }
+
+  private buildArena(): void {
+    this.scene.background = new THREE.Color(0x1a1420);
+    this.scene.fog = new THREE.Fog(0x1a1420, 40, 160);
+    const sun = new THREE.DirectionalLight(0xfff2dd, 2.2);
+    sun.position.set(30, 60, 20);
+    this.scene.add(sun, new THREE.AmbientLight(0x554466, 1.2));
+
+    const floor = new THREE.Mesh(
+      new THREE.PlaneGeometry(ARENA_HALF * 2, ARENA_HALF * 2, 24, 24),
+      new THREE.MeshLambertMaterial({ color: 0x3a3142, flatShading: true, wireframe: false }),
+    );
+    floor.rotation.x = -Math.PI / 2;
+    this.scene.add(floor);
+    const grid = new THREE.GridHelper(ARENA_HALF * 2, 24, 0x6a5a7a, 0x4a3f56);
+    (grid.material as THREE.Material).opacity = 0.6;
+    this.scene.add(grid);
+
+    const obsMat = new THREE.MeshLambertMaterial({ color: 0x5a4a6a, flatShading: true });
+    for (const [x, z, hx, hy, hz] of OBSTACLES) {
+      const box = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), obsMat);
+      box.position.set(x, hy, z);
+      this.scene.add(box);
+    }
+    const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
+    for (const [x, z, w, d] of [
+      [0, -ARENA_HALF - 1, ARENA_HALF * 2 + 4, 2],
+      [0, ARENA_HALF + 1, ARENA_HALF * 2 + 4, 2],
+      [-ARENA_HALF - 1, 0, 2, ARENA_HALF * 2 + 4],
+      [ARENA_HALF + 1, 0, 2, ARENA_HALF * 2 + 4],
+    ]) {
+      const wall = new THREE.Mesh(new THREE.BoxGeometry(w, 12, d), wallMat);
+      wall.position.set(x, 6, z);
+      this.scene.add(wall);
+    }
+  }
+
+  /** Interpolated view of the world INTERP_DELAY_MS in the past. */
+  private interpolated(): Snapshot | null {
+    if (this.snapshots.length === 0) return null;
+    const t = performance.now() - INTERP_DELAY_MS;
+    let a = this.snapshots[0];
+    let b = this.snapshots[this.snapshots.length - 1];
+    for (let i = 0; i < this.snapshots.length - 1; i++) {
+      if (this.snapshots[i].at <= t && this.snapshots[i + 1].at >= t) {
+        a = this.snapshots[i];
+        b = this.snapshots[i + 1];
+        break;
+      }
+    }
+    if (a === b || b.at === a.at) return b.snap;
+    const f = Math.max(0, Math.min(1, (t - a.at) / (b.at - a.at)));
+    const lerp = (x: number, y: number) => x + (y - x) * f;
+    const mechs: MechView[] = b.snap.mechs.map((mb) => {
+      const ma = a.snap.mechs.find((m) => m.id === mb.id);
+      if (!ma) return mb;
+      return {
+        ...mb,
+        pos: { x: lerp(ma.pos.x, mb.pos.x), y: 0, z: lerp(ma.pos.z, mb.pos.z) },
+        yaw: lerp(ma.yaw, mb.yaw),
+      };
+    });
+    return { ...b.snap, mechs };
+  }
+
+  private projectileMeshes: THREE.Mesh[] = [];
+
+  private loop = (): void => {
+    requestAnimationFrame(this.loop);
+    const snap = this.interpolated();
+    if (snap) this.renderWorld(snap);
+    this.renderer.setRenderTarget(this.target);
+    this.renderer.render(this.scene, this.camera);
+    this.renderer.setRenderTarget(null);
+    this.renderer.render(this.screenScene, this.screenCamera);
+  };
+
+  private renderWorld(snap: Snapshot): void {
+    const seen = new Set<string>();
+    for (const m of snap.mechs) {
+      seen.add(m.id);
+      if (m.id === this.playerId) {
+        // first-person: camera at core height, own mesh hidden
+        const h = CORE_HEIGHT[(m.chassis as ChassisKind) ?? "biped"];
+        this.camera.position.set(m.pos.x, h + 0.4, m.pos.z);
+        this.camera.rotation.order = "YXZ";
+        this.camera.rotation.y = this.yaw + Math.PI; // three.js -z forward vs our +z
+        this.camera.rotation.x = this.pitch;
+        this.renderHud(m);
+        continue;
+      }
+      let r = this.remotes.get(m.id);
+      if (!r) {
+        r = new RemoteMech(this.scene, TINTS[this.remotes.size % TINTS.length]);
+        this.remotes.set(m.id, r);
+      }
+      r.sync(m);
+      r.group.position.set(m.pos.x, 0, m.pos.z);
+      r.group.rotation.y = m.yaw;
+    }
+    for (const [id, r] of [...this.remotes]) {
+      if (!seen.has(id)) {
+        r.dispose();
+        this.remotes.delete(id);
+      }
+    }
+    // projectiles: reuse a small mesh pool
+    while (this.projectileMeshes.length < snap.projectiles.length) {
+      const mesh = new THREE.Mesh(
+        new THREE.SphereGeometry(0.35, 6, 4),
+        new THREE.MeshBasicMaterial({ color: 0xffdd66 }),
+      );
+      this.scene.add(mesh);
+      this.projectileMeshes.push(mesh);
+    }
+    this.projectileMeshes.forEach((mesh, i) => {
+      const p = snap.projectiles[i];
+      mesh.visible = Boolean(p);
+      if (p) mesh.position.set(p.pos.x, p.pos.y, p.pos.z);
+    });
+  }
+
+  private renderHud(me: MechView): void {
+    const parts = Object.entries(me.parts)
+      .map(([v, hp]) => `<div class="part"><span>${v}</span><span>${hp}</span></div>`)
+      .join("");
+    const status = this.mirror
+      ? statusLines(this.mirror.body, this.myChassis)
+          .map((s) => `<div class="warn">${s}</div>`)
+          .join("")
+      : "";
+    this.hud.innerHTML = `${status}<div class="parts">${parts}</div>`;
+  }
+
+  private onResize(): void {
+    this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.target.setSize(Math.floor(window.innerWidth * PIXELATE), Math.floor(window.innerHeight * PIXELATE));
+  }
+}
