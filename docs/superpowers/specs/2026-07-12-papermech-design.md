@@ -1,0 +1,124 @@
+# Papermech — Design Spec
+
+**Date:** 2026-07-12
+**Status:** Approved design, pre-implementation
+
+## What it is
+
+A browser-based 4-player mech arena shooter — Quake-like speed and agility applied to multi-part mechs with Armored Core-style part-level customization, rendered in PS1-or-simpler low-poly 3D. One always-live arena, endless deathmatch: players join at any time, build a mech in the garage, fight, die, rebuild, respawn.
+
+It is a demonstration piece for two library families:
+
+- **paper\*** (TypeScript, from npm): `paperdoll` (bodies as containment graphs), `paperfold` (patches — change as a value), `papermold` (structural conformance profiles), `paperchain` (relations; not used in v1).
+- **bogkit** (Rust, path dependency on the sibling checkout): `fold` (incremental materialized views) powers the server's scoreboard/kill-feed/stats. `anny`/`ese` are deferred to v2.
+
+The design thesis is papermold's own relay, applied to an FPS: **the server counts → paperfold reifies → papermold judges.** Hit points are plain server-side numbers; when a threshold crosses, a structural fact is emitted; every client applies the same deterministic paperfold patch; game-significant states (legless, disarmed, dead) are papermold conformance flips, not scripted flags.
+
+## Repo layout
+
+Location: `/Users/edouard/Developer/papermech` (sibling of `untitled folder`).
+
+```
+papermech/
+├── server/                  # Rust crate, own cargo project (NOT in bogkit's workspace)
+│   ├── Cargo.toml           # fold = { path = "../../untitled folder/bogkit/fold" }
+│   └── src/
+│       ├── main.rs          # axum ws wiring, tick loop — no rules
+│       ├── model.rs         # facts, wire types, constants — no logic
+│       ├── parts.rs         # part catalog: costs, HP, stats derivation from body JSON
+│       ├── sim.rs           # 20 Hz simulation: kinematics, hit resolution, part HP
+│       └── engine.rs        # fold pipeline over combat facts; game orchestration
+├── client/                  # Vite + TypeScript + three.js
+│   ├── index.html
+│   └── src/
+│       ├── protocol.ts      # wire types, mirrors model.rs
+│       ├── mech.ts          # paperdoll body construction (garage logic)
+│       ├── damage.ts        # damage-event → deterministic paperfold patch
+│       ├── profiles.ts      # papermold judgments: deployable/mobile/armed/alive
+│       ├── mesh.ts          # body document → three.js flat-shaded geometry
+│       ├── garage.ts        # garage UI (chassis/weapons/armor within budget)
+│       ├── game.ts          # render loop, input capture, snapshot interpolation
+│       └── net.ts           # websocket glue
+└── docs/superpowers/specs/  # this document
+```
+
+**Division of authority:** the server is authoritative over movement, physics, hit resolution, part HP, and all numeric rules; it stores each mech body as opaque JSON and derives stats/hitboxes by walking it. The client owns all paper\* structure: garage builds are paperdoll documents, damage events become paperfold patches, statuses are papermold judgments. Bodies stay consistent across clients because patches are deterministic functions of broadcast events. paper\* laws are enforced client-side only; the server enforces a numeric mirror (acceptable for a friendly demo).
+
+## The mech
+
+A mech is a paperdoll body. Root vessel `core` (cockpit); core destruction is death. Chassis choice determines locomotion vessels ported below the core; two weapon hardpoint ports sit above; armor plate elements may be added inside chassis vessels, adding HP to their containing vessel.
+
+### Chassis
+
+| Chassis | Locomotion vessels | Top speed | Traits | Degradation |
+|---|---|---|---|---|
+| Biped | `leg-l`, `leg-r` | 10 u/s | full strafe, boost-dash | 1 leg: half speed, no dash. 0 legs: crawl 1 u/s, turret-only |
+| Quad | `leg-fl`,`leg-fr`,`leg-bl`,`leg-br` | 7 u/s | no aim bob (stable) | speed scales with legs remaining; mobile until 0 legs |
+| Tracked | `treads` | 5 u/s | heaviest armor budget, no dash | full speed until treads destroyed, then immobile |
+
+### Weapons (one per hardpoint, max 2)
+
+| Weapon | Type | Profile |
+|---|---|---|
+| `cannon` | hitscan | high damage, slow refire |
+| `mg` | hitscan | rapid, low damage, armor-stripper |
+| `rocket` | slow projectile | splash damages multiple vessels at reduced damage — the anti-quad/anti-tank tool |
+
+### Garage budget
+
+Flat budget of **1000 points** per build, spent on chassis, weapons, and armor plates. Exact part prices and HP values are tuned during implementation; they live in one table (`parts.rs`, mirrored in `mech.ts`). Legality is judged two ways: papermold profile `deployable` (has core, ≥1 locomotion vessel, ≤2 weapons — structure only) on the client, and numeric checks (budget, part counts) on the server, which is final.
+
+## Damage relay
+
+1. **Server counts.** Shots resolve server-side against per-vessel AABB hitboxes derived from body structure. Vessel HP decrements. High-frequency plain numbers; no structural churn.
+2. **Paperfold reifies.** At vessel HP = 0 the server emits a `PartDestroyed` fact. Every client maps the fact to the same deterministic patch: delete the vessel (a severed arm takes its mounted weapon with it, structurally); for core destruction, insert `{kind:"status", type:"dead"}`. Clients record patch history per mech — killcam-by-`invertPatch` is a v1 stretch goal (data captured, UI later).
+3. **Papermold judges.** After each patch, clients re-judge `mobile`, `armed`, `alive`, and chassis-specific `crippled` profiles. HUD states ("LEG DESTROYED — MOBILITY IMPAIRED") are conformance flips. The server mirrors the same judgments numerically (legs remaining → speed multiplier), so gameplay never depends on TypeScript running.
+
+## Server
+
+Wiring follows bogkit's chat example: websocket clients → `std::sync::mpsc` → one ingest thread that owns the fold `Stream` → `tokio::sync::watch` broadcast. Two loops:
+
+- **Sim tick, 20 Hz** (ephemeral state, not in fold): integrate simple kinematics (position, yaw, aim pitch, velocity) on a flat arena with static obstacle AABBs; resolve hitscan rays and rocket projectiles against per-vessel AABBs; decrement HP. Broadcast a compact `Snapshot` (poses + vessel-HP summaries) every tick; clients interpolate ~100 ms behind.
+- **Fold pipeline** (durable facts): `Damage{shooter, victim, vessel, amount}`, `PartDestroyed{victim, vessel, by}`, `Kill{killer, victim}`, `Spawn`/`Despawn`. Materialized views: scoreboard (kills/deaths), damage-dealt table, part-loss leaderboard, kill feed (recent bag). Views ship as a `GameState` message on change — the scoreboard is never recomputed, only repaired incrementally.
+
+### Wire protocol
+
+Client → server (JSON per ws text message):
+
+- `join{name, body}` — full paperdoll body JSON. Server validates numerically (budget, counts), derives stats + hitboxes.
+- `input{seq, throttle, strafe, turn, aim, dash, fire: [bool, bool]}` — sent at client frame rate; server consumes latest per tick.
+- `respawn{body}` — after death; garage again.
+
+Server → client:
+
+- `snapshot` at 20 Hz (poses, vessel HP summaries).
+- `event` — facts, for patch application and effects.
+- `gamestate` — fold views, on change.
+
+Player cap 4; a 5th connection receives spectator snapshots only. Disconnect emits `Despawn` and frees the slot. Malformed messages are dropped.
+
+## Rendering
+
+No modeled assets. `mesh.ts` compiles the paperdoll document into three.js primitives: each vessel becomes a flat-shaded box or cylinder sized by part type, positioned by walking ports (`deriveLayout` seeds topology; a small per-chassis placement table maps it to 3D offsets). When a patch deletes a vessel the mesh rebuild is automatic and visibly correct — the arm is simply gone; a quad missing legs lists cosmetically to one side.
+
+Aesthetic: `MeshLambertMaterial` with `flatShading`, low vertex counts, low-resolution render target upscaled for PS1 pixel crunch, distance fog, one directional light, no textures, no shadows. Arena: flat ~120×120 u ground plane, a handful of box obstacles and ramps, colored boundary walls. First-person camera at core height, the two weapon boxes visible at the screen edges.
+
+## Error handling
+
+- Server rejects overbudget/malformed bodies at `join`/`respawn` with a reason string; the client pre-validates with papermold so rejection is rare.
+- The ingest thread is the single writer to the fold stream.
+- Network hiccups: clients render from the last interpolation buffer; the ws reconnects and re-joins through the garage.
+
+## Testing
+
+- **Rust:** stat derivation from body JSON per chassis; hit resolution against vessel AABBs; HP threshold → `PartDestroyed`; fold view correctness (scoreboard math, kill feed ordering); budget validation.
+- **Vitest:** garage bodies conform to `deployable`; every damage-event kind maps to a lawful patch (apply → kernel-valid body; apply-then-invert → identity); profile flips (biped at 0 legs fails `mobile`; quad at 0 legs fails `mobile`); mesh compiler handles every legal body and every post-damage body without error.
+- **Playtest:** two browser windows plus a scripted ws bot for a third player.
+
+## Out of scope for v1
+
+- ese/anny semantic sensor panel (v2).
+- Killcam/replay UI (patch history is captured in v1; UI later).
+- Field scavenging / mid-match grafting.
+- paperchain relations (candidate v2: tether/grapple weapons).
+- Sound, mobile controls, matchmaking, auth, persistence across server restarts.
