@@ -13,8 +13,9 @@ describe("mesh compiler", () => {
     for (const vessel of Object.keys(body.vessels)) {
       expect(group.getObjectByName(vessel), vessel).toBeDefined();
     }
-    // both arms carry weapons -> barrels
-    expect(group.getObjectByName("arm-l-barrel")).toBeDefined();
+    // both arms carry weapons -> weapon assemblies inside the arm groups
+    expect(group.getObjectByName("arm-l")!.getObjectByName("weapon")).toBeDefined();
+    expect(group.getObjectByName("arm-r")!.getObjectByName("weapon")).toBeDefined();
   });
 
   test("rebuild after part_destroyed patch drops the child", () => {
@@ -23,6 +24,15 @@ describe("mesh compiler", () => {
     const group = compileMesh(m.body, "biped", 0xff8844);
     expect(group.getObjectByName("arm-l")).toBeUndefined();
     expect(group.getObjectByName("core")).toBeDefined();
+  });
+
+  test("every weapon kind compiles to a distinct assembly", () => {
+    const kinds = ["mg", "smg", "burst", "cannon", "rocket", "blade", "laser", "aegis"] as const;
+    for (const k of kinds) {
+      const body = buildMech({ chassis: "biped", weapons: [k, null], armor: {}, modules: 0 });
+      const group = compileMesh(body, "biped", 0xff8844);
+      expect(group.getObjectByName("arm-l")!.getObjectByName("weapon"), k).toBeDefined();
+    }
   });
 
   test("unknown vessel names do not throw", () => {

@@ -99,7 +99,7 @@ Player cap 4; a 5th connection receives spectator snapshots only. Disconnect emi
 
 ## Rendering
 
-No modeled assets. `mesh.ts` compiles the paperdoll document into three.js primitives: each vessel becomes a flat-shaded box or cylinder sized by part type, positioned by walking ports (`deriveLayout` seeds topology; a small per-chassis placement table maps it to 3D offsets). When a patch deletes a vessel the mesh rebuild is automatic and visibly correct — the arm is simply gone; a quad missing legs lists cosmetically to one side.
+No modeled assets. `mesh.ts` compiles the paperdoll document into per-vessel low-poly assemblies (jointed legs, pauldrons, sensor heads, per-kind weapon builds), each contained inside its vessel hitbox, positioned by walking ports (`deriveLayout` seeds topology; a small per-chassis placement table maps it to 3D offsets). When a patch deletes a vessel the mesh rebuild is automatic and visibly correct — the arm is simply gone; a quad missing legs lists cosmetically to one side.
 
 Aesthetic: `MeshLambertMaterial` with `flatShading`, low vertex counts, low-resolution render target upscaled for PS1 pixel crunch, distance fog, one directional light, no textures, no shadows. Arena: flat ~120×120 u ground plane, a handful of box obstacles and ramps, colored boundary walls. First-person camera at core height, the two weapon boxes visible at the screen edges.
 
