@@ -87,7 +87,7 @@ export class Garage {
         <h2>armor plates (+50 HP, 50pt, max ${ARMOR_MAX_PER_VESSEL})</h2>${armorRows}
         <p class="budget ${okBudget ? "" : "over"}">${cost} / ${BUDGET} pts</p>
         <button id="deploy" ${okBudget && okProfile ? "" : "disabled"}>DEPLOY</button>
-        <p class="hint">WASD move · mouse aim · L/R click fire · shift dash · click to lock pointer</p>
+        <p class="hint">WASD move · mouse aim · click fire · 1/2 switch weapon · shift dash</p>
       </div>`;
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-chassis]").forEach((b) => {

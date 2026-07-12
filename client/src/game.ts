@@ -6,7 +6,7 @@ import type { Body } from "paperdoll";
 
 import { MechMirror } from "./damage";
 import { Garage } from "./garage";
-import { type ChassisKind } from "./mech";
+import { type ChassisKind, type GarageConfig } from "./mech";
 import { CORE_HEIGHT, compileMesh } from "./mesh";
 import { Net } from "./net";
 import { statusLines } from "./profiles";
@@ -96,6 +96,9 @@ export class Game {
   private needYawSync = false;
   private keys = new Set<string>();
   private fire: [boolean, boolean] = [false, false];
+  private mouseFire = false;
+  private activeSlot: 0 | 1 = 0;
+  private myWeapons: [string | null, string | null] = [null, null];
   private dash = false;
 
   private hud: HTMLElement;
@@ -123,7 +126,7 @@ export class Game {
     this.feed = document.getElementById("feed")!;
     this.board = document.getElementById("board")!;
     this.garage = new Garage(document.getElementById("garage")!);
-    this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis);
+    this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis, cfg);
     this.bindInput();
     this.connect();
     (window as unknown as Record<string, unknown>).__mech = this; // debug/bot access
@@ -174,7 +177,7 @@ export class Game {
     this.net.onClose = () => this.garage.show("connection lost — refresh to rejoin");
   }
 
-  private deploy(body: Body, chassis: ChassisKind): void {
+  private deploy(body: Body, chassis: ChassisKind, cfg?: GarageConfig): void {
     this.myBody = body;
     this.myChassis = chassis;
     this.mirror = new MechMirror(body);
@@ -186,6 +189,9 @@ export class Game {
     }
     this.dead = false;
     this.needYawSync = true;
+    this.myWeapons = cfg ? [cfg.weapons[0], cfg.weapons[1]] : [null, null];
+    this.activeSlot = this.myWeapons[0] ? 0 : 1;
+    this.mouseFire = false;
     this.fire = [false, false];
     this.dash = false;
     this.keys.clear();
@@ -239,16 +245,16 @@ export class Game {
     document.addEventListener("keydown", (e) => {
       this.keys.add(e.code);
       if (e.code === "ShiftLeft") this.dash = true;
+      if (e.code === "Digit1" && this.myWeapons[0]) this.activeSlot = 0;
+      if (e.code === "Digit2" && this.myWeapons[1]) this.activeSlot = 1;
     });
     document.addEventListener("keyup", (e) => this.keys.delete(e.code));
     document.addEventListener("mousedown", (e) => {
       if (document.pointerLockElement !== canvas) return;
-      if (e.button === 0) this.fire[0] = true;
-      if (e.button === 2) this.fire[1] = true;
+      if (e.button === 0 || e.button === 2) this.mouseFire = true;
     });
-    document.addEventListener("mouseup", (e) => {
-      if (e.button === 0) this.fire[0] = false;
-      if (e.button === 2) this.fire[1] = false;
+    document.addEventListener("mouseup", () => {
+      this.mouseFire = false;
     });
     document.addEventListener("contextmenu", (e) => e.preventDefault());
     const hint = document.getElementById("lockhint")!;
@@ -276,7 +282,7 @@ export class Game {
       turn: Math.max(-0.5, Math.min(0.5, wrap(this.yaw - this.serverYaw))),
       pitch: this.pitch,
       dash: this.dash,
-      fire: this.fire,
+      fire: [this.activeSlot === 0 && this.mouseFire, this.activeSlot === 1 && this.mouseFire],
     };
     this.dash = false;
     this.net.sendInput(input);
@@ -440,6 +446,15 @@ export class Game {
   }
 
   private renderHud(me: MechView): void {
+    const arms = ["arm-l", "arm-r"];
+    const weaponRow = this.myWeapons
+      .map((w, i) => {
+        if (!w) return "";
+        const severed = this.mirror && !(arms[i] in this.mirror.body.vessels);
+        const cls = [i === this.activeSlot ? "active" : "", severed ? "severed" : ""].join(" ");
+        return `<span class="weapon ${cls}">[${i + 1}] ${w}</span>`;
+      })
+      .join("");
     const parts = Object.entries(me.parts)
       .map(([v, hp]) => `<div class="part"><span>${v}</span><span>${hp}</span></div>`)
       .join("");
@@ -448,7 +463,7 @@ export class Game {
           .map((s) => `<div class="warn">${s}</div>`)
           .join("")
       : "";
-    this.hud.innerHTML = `${status}<div class="parts">${parts}</div>`;
+    this.hud.innerHTML = `${status}<div class="weapons">${weaponRow}</div><div class="parts">${parts}</div>`;
   }
 
   private onResize(): void {
