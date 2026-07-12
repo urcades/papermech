@@ -32,6 +32,8 @@ export function describeFact(f: Fact, nameOf: (slot: string) => string = (s) => 
   if ("kill" in f) return `${nameOf(f.kill.killer)} destroyed ${nameOf(f.kill.victim)}`;
   if ("part_destroyed" in f)
     return `${nameOf(f.part_destroyed.by)} blew ${nameOf(f.part_destroyed.victim)}'s ${f.part_destroyed.vessel} off`;
+  if ("terrain_destroyed" in f)
+    return `${nameOf(f.terrain_destroyed.by)} blasted a hole in ${f.terrain_destroyed.structure}`;
   if ("salvaged" in f) return `${nameOf(f.salvaged.player)} salvaged a ${f.salvaged.kind}`;
   if ("damage" in f)
     return `${nameOf(f.damage.shooter)} hit ${nameOf(f.damage.victim)}'s ${f.damage.vessel} for ${f.damage.amount}`;
@@ -70,9 +72,8 @@ export function chronicleState(facts: Fact[], cursor: number): Map<string, Pilot
       p.alive = true;
       p.present = true;
     } else if ("despawn" in f) {
-      const p = at(f.despawn.player);
-      p.present = false;
-      p.alive = false;
+      // leaving is not dying: keep alive as-is so DESTROYED only means killed
+      at(f.despawn.player).present = false;
     } else if ("kill" in f) {
       const p = at(f.kill.victim);
       applySafe(p, f);
