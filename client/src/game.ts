@@ -424,6 +424,7 @@ export class Game {
         this.scene.add(cap);
       }
     }
+    this.scatterClutter();
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
     for (const [x, z, w, d] of [
       [0, -ARENA_HALF - 1, ARENA_HALF * 2 + 4, 2],
@@ -435,6 +436,98 @@ export class Game {
       wall.position.set(x, 30, z);
       this.scene.add(wall);
     }
+  }
+
+  /**
+   * Street-level set dressing: cars, trees, lamps, kiosks. Purely cosmetic
+   * (no hitboxes — a 6m war machine does not notice a hatchback), seeded so
+   * every client scatters the identical city.
+   */
+  private scatterClutter(): void {
+    // mulberry32: tiny deterministic PRNG
+    let seed = 0x9e3779b9;
+    const rand = () => {
+      seed |= 0;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const insideBuilding = (x: number, z: number) =>
+      CITY.some(([bx, yc, bz, hx, hy, hz]) => {
+        if (yc - hy > 0.1) return false; // catwalks don't block the street
+        return Math.abs(x - bx) < hx + 1.2 && Math.abs(z - bz) < hz + 1.2;
+      });
+    const nearSpawn = (x: number, z: number) =>
+      [[-48, -48], [48, 48], [-48, 48], [48, -48]].some(([sx, sz]) => Math.abs(x - sx) < 5 && Math.abs(z - sz) < 5);
+    const spot = (): [number, number] => {
+      for (let tries = 0; tries < 40; tries++) {
+        const x = (rand() * 2 - 1) * (ARENA_HALF - 3);
+        const z = (rand() * 2 - 1) * (ARENA_HALF - 3);
+        if (!insideBuilding(x, z) && !nearSpawn(x, z)) return [x, z];
+      }
+      return [0, -55];
+    };
+    const lambert = (color: number) => new THREE.MeshLambertMaterial({ color, flatShading: true });
+    const clutter = new THREE.Group();
+
+    const carColors = [0x8a4a4a, 0x4a6a8a, 0x8a8a6a, 0x5a5a5a, 0x6a4a7a].map(lambert);
+    const glass = lambert(0x2a2233);
+    for (let i = 0; i < 42; i++) {
+      const [x, z] = spot();
+      const car = new THREE.Group();
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.35, 2.3), carColors[i % carColors.length]);
+      body.position.y = 0.28;
+      const cabin = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.28, 1.1), glass);
+      cabin.position.set(0, 0.58, -0.15);
+      car.add(body, cabin);
+      car.position.set(x, 0, z);
+      car.rotation.y = Math.floor(rand() * 8) * (Math.PI / 4); // parked on the grid, mostly
+      clutter.add(car);
+    }
+
+    const trunkMat = lambert(0x5a4634);
+    const leafMats = [0x3a6a4a, 0x4a7a4a, 0x6a7a3a].map(lambert);
+    for (let i = 0; i < 55; i++) {
+      const [x, z] = spot();
+      const h = 1.4 + rand() * 1.6;
+      const tree = new THREE.Group();
+      const trunk = new THREE.Mesh(new THREE.BoxGeometry(0.18, h, 0.18), trunkMat);
+      trunk.position.y = h / 2;
+      const canopy = new THREE.Mesh(
+        new THREE.ConeGeometry(0.55 + rand() * 0.5, h * 0.9, 5),
+        leafMats[i % leafMats.length],
+      );
+      canopy.position.y = h + h * 0.35;
+      tree.add(trunk, canopy);
+      tree.position.set(x, 0, z);
+      clutter.add(tree);
+    }
+
+    const poleMat = lambert(0x3a3a44);
+    const lampMat = new THREE.MeshBasicMaterial({ color: 0xffdd88 });
+    for (let i = 0; i < 26; i++) {
+      const [x, z] = spot();
+      const pole = new THREE.Mesh(new THREE.BoxGeometry(0.12, 3.2, 0.12), poleMat);
+      pole.position.set(x, 1.6, z);
+      const head = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.18, 0.3), lampMat);
+      head.position.set(x, 3.25, z);
+      clutter.add(pole, head);
+    }
+
+    const kioskMats = [0x6a5a4a, 0x4a5a6a].map(lambert);
+    for (let i = 0; i < 12; i++) {
+      const [x, z] = spot();
+      const kiosk = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1.1, 1.2), kioskMats[i % 2]);
+      kiosk.position.set(x, 0.55, z);
+      kiosk.rotation.y = Math.floor(rand() * 4) * (Math.PI / 2);
+      const roof = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.12, 1.5), lambert(0x8a7a55));
+      roof.position.set(x, 1.16, z);
+      roof.rotation.y = kiosk.rotation.y;
+      clutter.add(kiosk, roof);
+    }
+
+    this.scene.add(clutter);
   }
 
   /** Interpolated view of the world INTERP_DELAY_MS in the past. */
