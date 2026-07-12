@@ -7,6 +7,8 @@ publish = false
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 fold = { path = "../../untitled folder/bogkit/fold" }
+ese = { path = "../../untitled folder/bogkit/ese", features = ["dim-512", "quant-8"] }
+anny = { path = "../../untitled folder/bogkit/anny" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

@@ -223,3 +223,20 @@ New pieces, all additive (no existing fact variant or pipeline branch touched):
   extracted from inventory.ts into `client/src/diagram.ts` and shared.
 - **Garage CAREER panel** — top-5 rows from `/career`, fetched once per
   garage show, silent on failure.
+## Addendum: sensor terminal (2026-07-12)
+
+The Tab overlay gains a SENSOR section — a semantic search over the battle
+log, demonstrating bogkit's remaining two crates:
+
+- **ese** embeds each battle-event line ("p2 severed p1's leg-r with
+  weapons fire") into a 512-dim static-embedding vector at fact-apply time;
+  the model is compiled into the server binary.
+- **anny** holds those vectors in an HNSW graph (cosine distance, K=8);
+  a `{"type":"sensor","query":...}` wire command embeds the query and
+  returns `ServerMsg::Sensor { results: [{line, at_ms, score}] }`, targeted
+  to the asking connection.
+
+Damage facts are not indexed (20 Hz spam); Kill/PartDestroyed/Salvaged/
+Spawn/Despawn are. The index is server-lifetime-only and re-seeded from the
+fold `facts_log` bag on startup, so durability stays fold's job. Empty
+index or blank query degrade to an empty result set.

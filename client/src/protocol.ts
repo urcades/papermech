@@ -55,6 +55,7 @@ export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[] };
 
 /** Initial voxel state, sent once per connection right after welcome. */
 export type TerrainStructView = { id: string; dims: [number, number, number]; missing: string[] };
+export type SensorHit = { line: string; at_ms: number; score: number };
 
 export type ServerMsg =
   | ({ type: "welcome" } & { player_id: string })
@@ -62,7 +63,8 @@ export type ServerMsg =
   | ({ type: "snapshot" } & Snapshot)
   | { type: "event"; facts: Fact[] }
   | ({ type: "gamestate" } & GameStateView)
-  | { type: "reject"; reason: string };
+  | { type: "reject"; reason: string }
+  | { type: "sensor"; results: SensorHit[] };
 
 export type InputState = {
   throttle: number;
@@ -89,6 +91,10 @@ export function encodeRespawn(body: Body): string {
 
 export function encodeSalvage(partId: number, target: string): string {
   return JSON.stringify({ type: "salvage", part_id: partId, target });
+}
+
+export function encodeSensor(query: string): string {
+  return JSON.stringify({ type: "sensor", query });
 }
 
 export function decodeServerMsg(json: string): ServerMsg {

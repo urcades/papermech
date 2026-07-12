@@ -13,6 +13,7 @@ use fold::stream::Stream;
 
 use crate::model::*;
 use crate::parts::derive_spec;
+use crate::sensor::Sensor;
 use crate::sim::{VoxelStructure, World, split_city};
 
 // ---- fold pipeline ---------------------------------------------------------
@@ -96,6 +97,7 @@ pub enum Outbound {
 
 pub struct Engine {
     st: Stream<Fact, Pipeline>,
+    sensor: Sensor,
     world: World,
     players: Vec<Player>,
     next_event_id: u64,
@@ -121,7 +123,15 @@ impl Engine {
     fn with_world(db_path: &Path, world: World) -> Engine {
         let st = Stream::new(db_path, pipeline());
         let next_event_id = st.rtx(|(total, ..)| total.get()) as u64 + 1_000_000;
-        Engine { st, world, players: Vec::new(), next_event_id }
+        // The sensor index is in-memory only; re-seed it from the durable
+        // fact log so a restarted server can still answer about the past.
+        let mut sensor = Sensor::new();
+        st.rtx(|(_, bag, ..)| {
+            for (fact, _) in bag.iter() {
+                sensor.observe(&fact);
+            }
+        });
+        Engine { st, sensor, world, players: Vec::new(), next_event_id }
     }
 
     fn fact_id(&mut self) -> u64 {
@@ -147,6 +157,9 @@ impl Engine {
                 }
                 WireCmd::Respawn { body } => self.respawn(conn_id, body),
                 WireCmd::Salvage { part_id, target } => self.salvage(conn_id, part_id, &target),
+                WireCmd::Sensor { query } => {
+                    vec![Outbound::To(conn_id, ServerMsg::Sensor { results: self.sensor.query(&query) })]
+                }
             },
             Cmd::Disconnect { conn_id } => self.disconnect(conn_id),
             Cmd::Tick { now_ms } => self.tick(now_ms),
@@ -237,6 +250,8 @@ impl Engine {
             tx.insert(&bind);
             tx.insert(&fact);
         });
+        self.sensor.observe(&bind);
+        self.sensor.observe(&fact);
         vec![
             Outbound::To(conn_id, ServerMsg::Welcome { player_id: slot }),
             Outbound::To(conn_id, self.terrain_msg()),
@@ -267,6 +282,8 @@ impl Engine {
             tx.insert(&bind);
             tx.insert(&fact);
         });
+        self.sensor.observe(&bind);
+        self.sensor.observe(&fact);
         vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![bind, fact] })]
     }
 
@@ -281,6 +298,7 @@ impl Engine {
                     *event_id = id;
                 }
                 self.st.wtx(|tx| tx.insert(&fact));
+        self.sensor.observe(&fact);
                 vec![
                     Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
                     Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
@@ -298,6 +316,7 @@ impl Engine {
         self.world.remove_mech(&p.player_id);
         let fact = Fact::Despawn { event_id: self.fact_id(), player: p.player_id, at_ms: self.world.now_ms };
         self.st.wtx(|tx| tx.insert(&fact));
+        self.sensor.observe(&fact);
         vec![
             Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
             Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
@@ -328,6 +347,9 @@ impl Engine {
                     tx.insert(f);
                 }
             });
+            for f in &facts {
+                self.sensor.observe(f);
+            }
             out.push(Outbound::Broadcast(ServerMsg::Event { facts }));
             out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
         }
@@ -520,6 +542,35 @@ mod tests {
         assert!(!structures.is_empty());
         assert!(structures.iter().all(|s| s.missing.is_empty()), "fresh arena has no holes");
         assert!(structures.iter().any(|s| s.id.starts_with("bldg-")));
+}
+
+    #[test]
+    fn sensor_query_returns_indexed_events_targeted() {
+        let mut e = fresh("sensor");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        // empty-ish index still answers (spawn facts only), never errors
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Sensor { query: "who deployed".into() } });
+        assert!(matches!(&out[0], Outbound::To(1, ServerMsg::Sensor { results }) if !results.is_empty()));
+
+        // drive p1's fire until p2 dies (same geometry as the kill test)
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 1, input: aim } });
+        for i in 0..40u64 {
+            e.apply(Cmd::Tick { now_ms: (i + 1) * 1300 });
+            if e.gamestate().scoreboard.iter().any(|r| r.player == "p1" && r.kills == 1) {
+                break;
+            }
+            e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: i + 2, input: aim } });
+        }
+        let out = e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Sensor { query: "kill confirmed destroyed mech".into() } });
+        let Outbound::To(2, ServerMsg::Sensor { results }) = &out[0] else {
+            panic!("expected targeted sensor reply, got {out:?}");
+        };
+        assert!(
+            results.iter().any(|h| h.line.contains("destroyed")),
+            "no kill line in sensor results: {results:?}"
+        );
     }
 
     #[test]

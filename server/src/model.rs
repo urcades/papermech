@@ -124,6 +124,7 @@ pub enum WireCmd {
     },
     Respawn { body: serde_json::Value },
     Salvage { part_id: u64, target: String },
+    Sensor { query: String },
 }
 
 /// Commands entering the ingest thread: wire commands stamped with the
@@ -241,6 +242,15 @@ pub struct TerrainStructView {
     pub missing: Vec<String>,
 }
 
+/// One sensor-terminal search hit: a rendered battle-event line, when it
+/// happened, and its relevance to the query (bigger = more relevant).
+#[derive(Debug, Clone, Serialize)]
+pub struct SensorHit {
+    pub line: String,
+    pub at_ms: u64,
+    pub score: f32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
@@ -250,6 +260,7 @@ pub enum ServerMsg {
     Event { facts: Vec<Fact> },
     Gamestate(GameStateView),
     Reject { reason: String },
+    Sensor { results: Vec<SensorHit> },
 }
 
 #[cfg(test)]

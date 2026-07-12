@@ -7,16 +7,69 @@
 import type { Body } from "paperdoll";
 
 import { bodyDiagramSvg } from "./diagram";
+import type { SensorHit } from "./protocol";
 import type { NearbyPart } from "./salvage";
 import { legalTargets } from "./salvage";
 
 export class Inventory {
   private root: HTMLElement;
+  /** Rebuilt on every refresh (paperdoll + salvage). */
+  private grid: HTMLElement;
+  /** Persistent, so the sensor input keeps focus/value across refreshes. */
+  private sensor: HTMLElement;
+  private sensorResults: HTMLElement;
   visible = false;
   onEquip: (partId: number, target: string) => void = () => {};
+  onSensor: (query: string) => void = () => {};
 
   constructor(root: HTMLElement) {
     this.root = root;
+    const wrap = document.createElement("div");
+    wrap.className = "inv-wrap";
+    this.grid = document.createElement("div");
+    this.sensor = document.createElement("div");
+    this.sensor.className = "inv-sensor";
+    this.sensor.innerHTML = `
+      <h1>SENSOR</h1>
+      <p class="inv-sub">semantic battle log — ese embeddings + anny hnsw</p>
+      <form class="inv-sensor-form">
+        <input type="text" placeholder="who lost a leg?" maxlength="200" />
+        <button type="submit">QUERY</button>
+      </form>
+      <div class="inv-sensor-results"><p class="inv-empty">ask the battle log anything</p></div>`;
+    this.sensorResults = this.sensor.querySelector(".inv-sensor-results")!;
+    const form = this.sensor.querySelector<HTMLFormElement>(".inv-sensor-form")!;
+    const input = form.querySelector<HTMLInputElement>("input")!;
+    // keep WASD/space/tab from leaking into movement while typing
+    input.addEventListener("keydown", (e) => e.stopPropagation());
+    input.addEventListener("keyup", (e) => e.stopPropagation());
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const q = input.value.trim();
+      if (q) this.onSensor(q);
+    };
+    wrap.append(this.grid, this.sensor);
+    root.appendChild(wrap);
+  }
+
+  /** Render results of the last sensor query (server-ranked, best first). */
+  setSensorResults(hits: SensorHit[]): void {
+    if (hits.length === 0) {
+      this.sensorResults.innerHTML = `<p class="inv-empty">no matching battle events</p>`;
+      return;
+    }
+    const mmss = (ms: number) => {
+      const s = Math.floor(ms / 1000);
+      return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+    };
+    this.sensorResults.innerHTML = hits
+      .map(
+        (h) =>
+          `<div class="inv-hit"><span class="inv-hit-t">${mmss(h.at_ms)}</span>` +
+          `<span class="inv-hit-line">${escapeHtml(h.line)}</span>` +
+          `<span class="inv-hit-score">${h.score.toFixed(2)}</span></div>`,
+      )
+      .join("");
   }
 
   toggle(): boolean {
@@ -32,7 +85,7 @@ export class Inventory {
 
   refresh(body: Body, partsHp: Record<string, number>, nearby: NearbyPart[]): void {
     if (!this.visible) return;
-    this.root.innerHTML = `
+    this.grid.innerHTML = `
       <div class="inv-panel">
         <div class="inv-left">
           <h1>EQUIPMENT</h1>
@@ -45,7 +98,7 @@ export class Inventory {
           <p class="inv-hint">TAB to close</p>
         </div>
       </div>`;
-    this.root.querySelectorAll<HTMLButtonElement>("[data-equip]").forEach((b) => {
+    this.grid.querySelectorAll<HTMLButtonElement>("[data-equip]").forEach((b) => {
       b.onclick = () => {
         const [id, target] = b.dataset.equip!.split("@");
         this.onEquip(Number(id), target);
@@ -68,4 +121,8 @@ export class Inventory {
       })
       .join("");
   }
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }

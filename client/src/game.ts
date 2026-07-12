@@ -176,6 +176,7 @@ export class Game {
     this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis, cfg);
     this.inventory = new Inventory(document.getElementById("inventory")!);
     this.inventory.onEquip = (partId, target) => this.net.salvage(partId, target);
+    this.inventory.onSensor = (query) => this.net.sensor(query);
     this.salvageToast = document.getElementById("salvagetoast")!;
     this.bindInput();
     this.connect();
@@ -238,6 +239,9 @@ export class Game {
           break;
         case "gamestate":
           this.renderGamestate(msg);
+          break;
+        case "sensor":
+          if (this.inventory.visible) this.inventory.setSensorResults(msg.results);
           break;
       }
     };

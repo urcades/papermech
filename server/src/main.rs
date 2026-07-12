@@ -7,6 +7,7 @@
 //! thread stays the single writer.
 
 mod engine;
+mod sensor;
 mod model;
 mod parts;
 mod sim;

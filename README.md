@@ -162,6 +162,19 @@ and derives the same deterministic paperfold `deleteVessel` patch
 "intact / breached / destroyed" are conformance flips. Joining clients
 get a one-shot `terrain` message (structure ids + dims + missing voxels)
 right after `welcome`, then stay in sync on facts alone.
+## Sensor terminal
+
+The Tab overlay carries a **SENSOR** section: type a natural-language query
+("who lost a leg", "kill confirmed") and the server returns the most
+semantically relevant battle events. Every noteworthy fact (kills, severed
+parts, salvage, spawns — Damage is skipped as too high-frequency) is
+rendered into a human line, embedded with bogkit's **ese** (Embedded Static
+Embeddings — the whole model compiles into the binary, no runtime downloads)
+and inserted into an **anny** HNSW index under cosine distance. Queries
+embed the same way and return the top 8 nearest lines with timestamps and
+scores, targeted to the asking connection only. The index is in-memory for
+the server's lifetime, re-seeded from the durable fold fact log on restart.
+See `server/src/sensor.rs`.
 
 ## Tests
 
@@ -170,6 +183,8 @@ cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
 npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
 cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
 npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
+cd server && cargo test    # 60 tests: parts, sim, engine + fold views, sensor
+npm test                   # 34 tests: garage builds, profiles, patches, mesh
 ```
 
 ## Layout
@@ -178,6 +193,7 @@ npm test                   # 41 tests: garage builds, profiles, patches, mesh, c
 - `server/src/parts.rs` — body JSON → stats/HP/budget (pure)
 - `server/src/sim.rs` — 20 Hz world: movement, hitboxes, weapons (pure)
 - `server/src/engine.rs` — fold pipeline + orchestration (no I/O)
+- `server/src/sensor.rs` — semantic battle-log search (ese + anny)
 - `server/src/main.rs` — axum websocket wiring only
 - `client/src/{mech,profiles,damage,terrain,mesh}.ts` — the paper\* core (all tested)
 - `client/src/{garage,game,net}.ts` — DOM/three.js glue
