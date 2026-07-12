@@ -130,7 +130,8 @@ export class Game {
   }
 
   private connect(): void {
-    const url = `ws://${location.hostname}:3000/ws`;
+    const port = new URLSearchParams(location.search).get("server") ?? "3000";
+    const url = `ws://${location.hostname}:${port}/ws`;
     this.net = new Net(url);
     this.net.onMessage = (msg) => {
       switch (msg.type) {
@@ -257,13 +258,13 @@ export class Game {
   private buildArena(): void {
     this.scene.background = new THREE.Color(0x1a1420);
     this.scene.fog = new THREE.Fog(0x1a1420, 40, 160);
-    const sun = new THREE.DirectionalLight(0xfff2dd, 2.2);
+    const sun = new THREE.DirectionalLight(0xfff2dd, 3.2);
     sun.position.set(30, 60, 20);
-    this.scene.add(sun, new THREE.AmbientLight(0x554466, 1.2));
+    this.scene.add(sun, new THREE.AmbientLight(0x9988bb, 2.4));
 
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(ARENA_HALF * 2, ARENA_HALF * 2, 24, 24),
-      new THREE.MeshLambertMaterial({ color: 0x3a3142, flatShading: true, wireframe: false }),
+      new THREE.MeshLambertMaterial({ color: 0x4a4156, flatShading: true, wireframe: false }),
     );
     floor.rotation.x = -Math.PI / 2;
     this.scene.add(floor);
@@ -271,7 +272,7 @@ export class Game {
     (grid.material as THREE.Material).opacity = 0.6;
     this.scene.add(grid);
 
-    const obsMat = new THREE.MeshLambertMaterial({ color: 0x5a4a6a, flatShading: true });
+    const obsMat = new THREE.MeshLambertMaterial({ color: 0x7a6a8a, flatShading: true });
     for (const [x, z, hx, hy, hz] of OBSTACLES) {
       const box = new THREE.Mesh(new THREE.BoxGeometry(hx * 2, hy * 2, hz * 2), obsMat);
       box.position.set(x, hy, z);
