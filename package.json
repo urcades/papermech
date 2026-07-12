@@ -1,0 +1,21 @@
+{
+  "name": "papermech",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@types/three": "^0.185.1",
+    "paperdoll": "^0.8.2",
+    "paperfold": "^0.2.0",
+    "papermold": "^0.2.0",
+    "three": "^0.185.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.1.4",
+    "vitest": "^4.1.10"
+  }
+}
