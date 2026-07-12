@@ -18,8 +18,11 @@ pub const DASH_IMPULSE: f64 = 25.0;
 pub const DASH_COOLDOWN_MS: u64 = 2000;
 
 /// The one durable fact type flowing through the fold pipeline.
+/// Externally tagged (serde default) because fold's storage encoding
+/// (postcard) cannot represent internally-tagged enums. On the JSON wire a
+/// fact looks like {"damage": {...}}.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
 pub enum Fact {
     Damage { event_id: u64, shooter: String, victim: String, vessel: String, amount: i64, at_ms: u64 },
     PartDestroyed { event_id: u64, victim: String, vessel: String, by: String, at_ms: u64 },

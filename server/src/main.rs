@@ -1,3 +1,4 @@
+mod engine;
 mod sim;
 mod parts;
 mod model;
