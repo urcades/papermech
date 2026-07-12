@@ -63,11 +63,40 @@ WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapon
   Shoot an arm off and the weapon goes with it. Core destruction is death —
   back to the garage, rebuild, redeploy. Endless deathmatch; join any time.
 
+## Movement & energy
+
+Space jumps (bipeds and quads); double-tap-and-hold space fires the
+thrusters. Everything — jets, blade swings, laser charging, the aegis
+bubble — drains **one shared battery** that regenerates constantly
+(AC6-stamina style; boosting while charging a laser drains it doubly fast).
+Garage **power modules** add +50 max energy each but cost 100 pts and
+0.5 u/s of top speed. Airborne mechs clear low cover and can land on
+obstacle tops.
+
+## Weapons
+
+| | class | behavior |
+|---|---|---|
+| mg | ballistic | hitscan, steady |
+| smg | ballistic | hitscan, very fast, tiny damage |
+| burst | ballistic | 3 physical slugs per trigger pull |
+| cannon | ballistic | hitscan, heavy, slow |
+| rocket | ballistic | slow projectile, splash |
+| blade | energy | melee arc in front, big damage |
+| laser | energy | hold to charge (drains battery), release to fire; damage scales |
+| aegis | energy | 2.5 s personal bubble that nullifies all damage |
+
+Ballistic weapons carry finite magazines (dry guns click). Energy weapons
+never run dry but compete with your jets for battery.
+
 ## Salvage
 
-Destroyed vessels shed their parts: a severed arm drops its weapon, an
-armored vessel scatters its plates, and a killed mech's wreck sheds
-everything left. Parts lie in the arena for two minutes. Stand in the 3×3
+Destroyed vessels shed their parts: a severed arm drops its weapon (with
+whatever ammo was left in it — looting a dry gun is a real risk) plus an
+ammo crate or battery pack matching its class; an armored vessel scatters
+its plates; a killed mech's wreck sheds everything left. Ammo crates are
+instant-use (refill 40% of both magazines); battery packs mount as
+structural core modules (+50 max energy, refill). Parts lie in the arena for two minutes. Stand in the 3×3
 zone around one (a toast appears) and press **Tab** — the equipment menu
 shows your mech as a live 2D paperdoll diagram (paperdoll's own
 `deriveLayout`) beside the salvage in range. Equipping a weapon onto an
@@ -80,8 +109,8 @@ paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 ## Tests
 
 ```sh
-cd server && cargo test    # 34 tests: parts, sim, engine + fold views
-npm test                   # 28 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 44 tests: parts, sim, engine + fold views
+npm test                   # 31 tests: garage builds, profiles, patches, mesh
 ```
 
 ## Layout
