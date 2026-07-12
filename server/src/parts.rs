@@ -1,0 +1,342 @@
+//! Pure derivation: opaque paperdoll body JSON -> MechSpec (stats, per-vessel
+//! HP, budget legality). The client enforces paperdoll laws; the server only
+//! walks and counts, so structural nonsense is simply rejected numerically.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, WEAPON_VESSEL_HP};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chassis {
+    Biped,
+    Quad,
+    Tracked,
+}
+
+impl Chassis {
+    pub fn leg_vessels(&self) -> &'static [&'static str] {
+        match self {
+            Chassis::Biped => &["leg-l", "leg-r"],
+            Chassis::Quad => &["leg-fl", "leg-fr", "leg-bl", "leg-br"],
+            Chassis::Tracked => &["treads"],
+        }
+    }
+
+    pub fn cost(&self) -> i64 {
+        match self {
+            Chassis::Biped => 300,
+            Chassis::Quad => 400,
+            Chassis::Tracked => 350,
+        }
+    }
+
+    pub fn leg_hp(&self) -> i64 {
+        match self {
+            Chassis::Biped => 150,
+            Chassis::Quad => 100,
+            Chassis::Tracked => 400,
+        }
+    }
+
+    pub fn top_speed(&self) -> f64 {
+        match self {
+            Chassis::Biped => 10.0,
+            Chassis::Quad => 7.0,
+            Chassis::Tracked => 5.0,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Chassis::Biped => "biped",
+            Chassis::Quad => "quad",
+            Chassis::Tracked => "tracked",
+        }
+    }
+
+    fn legs_alive(&self, alive: &BTreeSet<String>) -> usize {
+        self.leg_vessels().iter().filter(|v| alive.contains(**v)).count()
+    }
+
+    /// Current top speed given the set of still-alive vessels.
+    pub fn speed(&self, alive: &BTreeSet<String>) -> f64 {
+        let legs = self.legs_alive(alive);
+        match self {
+            Chassis::Biped => match legs {
+                2 => 10.0,
+                1 => 5.0,
+                _ => 1.0,
+            },
+            Chassis::Quad => {
+                if legs == 0 { 1.0 } else { 7.0 * legs as f64 / 4.0 }
+            }
+            Chassis::Tracked => {
+                if legs == 0 { 0.0 } else { 5.0 }
+            }
+        }
+    }
+
+    pub fn dash_allowed(&self, alive: &BTreeSet<String>) -> bool {
+        matches!(self, Chassis::Biped) && self.legs_alive(alive) == 2
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponKind {
+    Mg,
+    Cannon,
+    Rocket,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectileStats {
+    pub speed: f64,
+    pub splash_radius: f64,
+    pub splash_damage: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponStats {
+    pub damage: i64,
+    pub refire_ms: u64,
+    pub projectile: Option<ProjectileStats>,
+}
+
+impl WeaponKind {
+    pub fn from_str(s: &str) -> Option<WeaponKind> {
+        match s {
+            "mg" => Some(WeaponKind::Mg),
+            "cannon" => Some(WeaponKind::Cannon),
+            "rocket" => Some(WeaponKind::Rocket),
+            _ => None,
+        }
+    }
+
+    pub fn cost(&self) -> i64 {
+        match self {
+            WeaponKind::Mg => 150,
+            WeaponKind::Cannon => 250,
+            WeaponKind::Rocket => 300,
+        }
+    }
+
+    pub fn stats(&self) -> WeaponStats {
+        match self {
+            WeaponKind::Mg => WeaponStats { damage: 8, refire_ms: 100, projectile: None },
+            WeaponKind::Cannon => WeaponStats { damage: 60, refire_ms: 1200, projectile: None },
+            WeaponKind::Rocket => WeaponStats {
+                damage: 50,
+                refire_ms: 1500,
+                projectile: Some(ProjectileStats { speed: 30.0, splash_radius: 6.0, splash_damage: 25 }),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MechSpec {
+    pub chassis: Chassis,
+    pub cost: i64,
+    pub vessel_hp: BTreeMap<String, i64>,
+    /// (vessel name, weapon) in stable order: arm-l then arm-r.
+    pub weapons: Vec<(String, WeaponKind)>,
+}
+
+pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
+    let vessels = body
+        .get("vessels")
+        .and_then(|v| v.as_object())
+        .ok_or("body has no vessels")?;
+    if !vessels.contains_key("core") {
+        return Err("body has no core vessel".to_string());
+    }
+
+    // chassis is inferred from which locomotion vessels exist
+    let has = |n: &str| vessels.contains_key(n);
+    let chassis = if has("treads") {
+        Chassis::Tracked
+    } else if has("leg-fl") || has("leg-fr") || has("leg-bl") || has("leg-br") {
+        Chassis::Quad
+    } else if has("leg-l") || has("leg-r") {
+        Chassis::Biped
+    } else {
+        return Err("body has no locomotion vessels".to_string());
+    };
+
+    let mut vessel_hp: BTreeMap<String, i64> = BTreeMap::new();
+    let mut weapons: Vec<(String, WeaponKind)> = Vec::new();
+    let mut cost = chassis.cost();
+
+    for (name, vessel) in vessels {
+        let base = if name == "core" {
+            CORE_HP
+        } else if chassis.leg_vessels().contains(&name.as_str()) {
+            chassis.leg_hp()
+        } else {
+            // any other vessel is a weapon arm; it must carry exactly one weapon
+            WEAPON_VESSEL_HP
+        };
+
+        let mut armor = 0usize;
+        let mut vessel_weapon: Option<WeaponKind> = None;
+        if let Some(contains) = vessel.get("contains").and_then(|c| c.as_array()) {
+            for el in contains {
+                match el.get("kind").and_then(|k| k.as_str()) {
+                    Some("armor") => armor += 1,
+                    Some("weapon") => {
+                        let kind = el
+                            .get("type")
+                            .and_then(|t| t.as_str())
+                            .and_then(WeaponKind::from_str)
+                            .ok_or_else(|| format!("unknown weapon in {name}"))?;
+                        if vessel_weapon.replace(kind).is_some() {
+                            return Err(format!("vessel {name} carries more than one weapon"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if armor > ARMOR_MAX_PER_VESSEL {
+            return Err(format!("vessel {name} exceeds {ARMOR_MAX_PER_VESSEL} armor plates"));
+        }
+        cost += armor as i64 * ARMOR_PLATE_COST;
+        vessel_hp.insert(name.clone(), base + armor as i64 * ARMOR_PLATE_HP);
+        if let Some(kind) = vessel_weapon {
+            cost += kind.cost();
+            weapons.push((name.clone(), kind));
+        }
+    }
+
+    if weapons.len() > 2 {
+        return Err("more than 2 weapons".to_string());
+    }
+    weapons.sort_by(|a, b| a.0.cmp(&b.0));
+    if cost > BUDGET {
+        return Err(format!("build costs {cost}, budget is {BUDGET}"));
+    }
+
+    Ok(MechSpec { chassis, cost, vessel_hp, weapons })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub fn body(chassis: &str, weapons: &[&str], armor: &[(&str, usize)]) -> serde_json::Value {
+        let mut vessels = serde_json::Map::new();
+        let mut core_ports = serde_json::Map::new();
+        let leg_names: Vec<&str> = match chassis {
+            "biped" => vec!["leg-l", "leg-r"],
+            "quad" => vec!["leg-fl", "leg-fr", "leg-bl", "leg-br"],
+            "tracked" => vec!["treads"],
+            _ => vec![],
+        };
+        let armor_of = |v: &str| -> Vec<serde_json::Value> {
+            let n = armor.iter().find(|(av, _)| *av == v).map(|(_, n)| *n).unwrap_or(0);
+            (0..n).map(|i| json!({"kind":"armor","type":"plate","id":format!("{v}-plate-{i}")})).collect()
+        };
+        for (i, leg) in leg_names.iter().enumerate() {
+            core_ports.insert(format!("mount-leg-{i}"), json!({"vessel": leg, "side": "top"}));
+            vessels.insert(leg.to_string(), json!({
+                "ports": {"top": {"vessel": "core", "side": format!("mount-leg-{i}")}},
+                "contains": armor_of(leg)
+            }));
+        }
+        for (i, w) in weapons.iter().enumerate() {
+            let arm = if i == 0 { "arm-l" } else { "arm-r" };
+            core_ports.insert(format!("mount-{arm}"), json!({"vessel": arm, "side": "in"}));
+            vessels.insert(arm.to_string(), json!({
+                "ports": {"in": {"vessel": "core", "side": format!("mount-{arm}")}},
+                "contains": [{"kind":"weapon","type": w, "id": format!("{arm}-{w}")}]
+            }));
+        }
+        vessels.insert("core".to_string(), json!({"ports": core_ports, "contains": armor_of("core")}));
+        json!({"root": "core", "vessels": vessels})
+    }
+
+    #[test]
+    fn biped_spec_derives() {
+        let spec = derive_spec(&body("biped", &["mg", "cannon"], &[])).unwrap();
+        assert_eq!(spec.chassis, Chassis::Biped);
+        assert_eq!(spec.cost, 300 + 150 + 250);
+        assert_eq!(spec.vessel_hp["core"], 300);
+        assert_eq!(spec.vessel_hp["leg-l"], 150);
+        assert_eq!(spec.vessel_hp["leg-r"], 150);
+        assert_eq!(spec.vessel_hp["arm-l"], 100);
+        assert_eq!(spec.weapons, vec![("arm-l".to_string(), WeaponKind::Mg), ("arm-r".to_string(), WeaponKind::Cannon)]);
+    }
+
+    #[test]
+    fn quad_and_tracked_specs() {
+        let q = derive_spec(&body("quad", &["rocket"], &[])).unwrap();
+        assert_eq!(q.chassis, Chassis::Quad);
+        assert_eq!(q.cost, 400 + 300);
+        assert_eq!(q.vessel_hp["leg-fl"], 100);
+        assert_eq!(q.vessel_hp.len(), 6); // core + 4 legs + arm-l
+
+        let t = derive_spec(&body("tracked", &[], &[])).unwrap();
+        assert_eq!(t.chassis, Chassis::Tracked);
+        assert_eq!(t.vessel_hp["treads"], 400);
+    }
+
+    #[test]
+    fn armor_adds_hp_and_cost() {
+        let spec = derive_spec(&body("biped", &["mg"], &[("core", 2), ("leg-l", 1)])).unwrap();
+        assert_eq!(spec.vessel_hp["core"], 300 + 100);
+        assert_eq!(spec.vessel_hp["leg-l"], 150 + 50);
+        assert_eq!(spec.cost, 300 + 150 + 3 * 50);
+    }
+
+    #[test]
+    fn rejects_bad_builds() {
+        // over budget: quad + 2 rockets + 1 armor = 400+600+50 = 1050
+        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[("core", 1)])).is_err());
+        // exactly at budget is fine: quad + 2 rockets = 1000
+        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[])).is_ok());
+        // no locomotion
+        assert!(derive_spec(&serde_json::json!({"root":"core","vessels":{"core":{}}})).is_err());
+        // too much armor on one vessel
+        assert!(derive_spec(&body("biped", &[], &[("core", 5)])).is_err());
+        // garbage
+        assert!(derive_spec(&serde_json::json!(null)).is_err());
+        assert!(derive_spec(&serde_json::json!({"vessels": 3})).is_err());
+    }
+
+    #[test]
+    fn rejects_three_weapons() {
+        // hand-build a body with 3 weapon arms
+        let mut b = body("biped", &["mg", "mg"], &[]);
+        b["vessels"]["arm-x"] = json!({"contains": [{"kind":"weapon","type":"mg","id":"x"}]});
+        assert!(derive_spec(&b).is_err());
+    }
+
+    #[test]
+    fn speed_degrades_per_chassis() {
+        let alive_all = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        // biped
+        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l", "leg-r"])), 10.0);
+        assert_eq!(Chassis::Biped.speed(&alive_all(&["leg-l"])), 5.0);
+        assert_eq!(Chassis::Biped.speed(&alive_all(&[])), 1.0);
+        assert!(Chassis::Biped.dash_allowed(&alive_all(&["leg-l", "leg-r"])));
+        assert!(!Chassis::Biped.dash_allowed(&alive_all(&["leg-l"])));
+        // quad
+        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])), 7.0);
+        assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr"])), 3.5);
+        assert_eq!(Chassis::Quad.speed(&alive_all(&[])), 1.0);
+        assert!(!Chassis::Quad.dash_allowed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])));
+        // tracked
+        assert_eq!(Chassis::Tracked.speed(&alive_all(&["treads"])), 5.0);
+        assert_eq!(Chassis::Tracked.speed(&alive_all(&[])), 0.0);
+    }
+
+    #[test]
+    fn weapon_stats_table() {
+        assert_eq!(WeaponKind::Mg.stats(), WeaponStats { damage: 8, refire_ms: 100, projectile: None });
+        assert_eq!(WeaponKind::Cannon.stats(), WeaponStats { damage: 60, refire_ms: 1200, projectile: None });
+        let r = WeaponKind::Rocket.stats();
+        assert_eq!((r.damage, r.refire_ms), (50, 1500));
+        assert_eq!(r.projectile, Some(ProjectileStats { speed: 30.0, splash_radius: 6.0, splash_damage: 25 }));
+    }
+}
