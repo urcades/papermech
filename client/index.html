@@ -57,6 +57,22 @@
       .inv-part button:hover { background: #5a4a6a; }
       .inv-empty { color: #9a8ab0; font-size: 12px; }
       .inv-hint { margin-top: 14px; font-size: 11px; color: #9a8ab0; }
+      .inv-wrap { display: flex; flex-direction: column; gap: 12px; max-height: 92vh; }
+      .inv-sensor { background: #1e1828; border: 2px solid #5a4a6a; padding: 14px 24px; max-width: 90vw; }
+      .inv-sensor h1 { font-size: 16px; letter-spacing: .3em; margin-bottom: 6px; }
+      .inv-sensor-form { display: flex; gap: 8px; margin-bottom: 8px; }
+      .inv-sensor-form input { flex: 1; font-family: inherit; font-size: 13px; background: #171221;
+        color: #e8e0f0; border: 1px solid #5a4a6a; padding: 6px 8px; }
+      .inv-sensor-form input:focus { outline: 1px solid #9a8ab0; }
+      .inv-sensor-form button { font-family: inherit; background: #2a2236; color: #e8e0f0;
+        border: 1px solid #5a4a6a; padding: 4px 12px; cursor: pointer; font-size: 12px; letter-spacing: .15em; }
+      .inv-sensor-form button:hover { background: #5a4a6a; }
+      .inv-sensor-results { max-height: 26vh; overflow-y: auto; }
+      .inv-hit { display: flex; gap: 10px; align-items: baseline; padding: 3px 0; font-size: 12px;
+        border-bottom: 1px solid #241d30; }
+      .inv-hit-t { color: #9a8ab0; min-width: 40px; }
+      .inv-hit-line { flex: 1; color: #e8e0f0; }
+      .inv-hit-score { color: #66dd99; font-size: 10px; }
       #garage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
         background: rgba(10, 8, 14, .88); z-index: 10; }
       .garage-panel { width: 520px; max-height: 92vh; overflow-y: auto; padding: 24px;

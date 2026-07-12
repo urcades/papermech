@@ -51,12 +51,15 @@ export type ScoreRow = {
 
 export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[] };
 
+export type SensorHit = { line: string; at_ms: number; score: number };
+
 export type ServerMsg =
   | ({ type: "welcome" } & { player_id: string })
   | ({ type: "snapshot" } & Snapshot)
   | { type: "event"; facts: Fact[] }
   | ({ type: "gamestate" } & GameStateView)
-  | { type: "reject"; reason: string };
+  | { type: "reject"; reason: string }
+  | { type: "sensor"; results: SensorHit[] };
 
 export type InputState = {
   throttle: number;
@@ -83,6 +86,10 @@ export function encodeRespawn(body: Body): string {
 
 export function encodeSalvage(partId: number, target: string): string {
   return JSON.stringify({ type: "salvage", part_id: partId, target });
+}
+
+export function encodeSensor(query: string): string {
+  return JSON.stringify({ type: "sensor", query });
 }
 
 export function decodeServerMsg(json: string): ServerMsg {
