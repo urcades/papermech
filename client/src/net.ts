@@ -2,7 +2,7 @@
 
 import type { Body } from "paperdoll";
 
-import { decodeServerMsg, encodeInput, encodeJoin, encodeRespawn, type InputState, type ServerMsg } from "./protocol";
+import { decodeServerMsg, encodeInput, encodeJoin, encodeRespawn, encodeSalvage, type InputState, type ServerMsg } from "./protocol";
 
 export class Net {
   private ws: WebSocket;
@@ -30,5 +30,9 @@ export class Net {
 
   sendInput(input: InputState): void {
     if (this.open) this.ws.send(encodeInput(++this.seq, input));
+  }
+
+  salvage(partId: number, target: string): void {
+    if (this.open) this.ws.send(encodeSalvage(partId, target));
   }
 }

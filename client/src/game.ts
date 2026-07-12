@@ -8,7 +8,9 @@ import { MechMirror } from "./damage";
 import { Garage } from "./garage";
 import { type ChassisKind, type GarageConfig } from "./mech";
 import { CORE_HEIGHT, compileMesh } from "./mesh";
+import { Inventory } from "./inventory";
 import { Net } from "./net";
+import { salvageableIds } from "./salvage";
 import { statusLines } from "./profiles";
 import type { Fact, GameStateView, InputState, MechView, Snapshot } from "./protocol";
 
@@ -104,6 +106,9 @@ export class Game {
   private hud: HTMLElement;
   private feed: HTMLElement;
   private board: HTMLElement;
+  private inventory!: Inventory;
+  private salvageToast!: HTMLElement;
+  private nearbyIds: number[] = [];
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: false });
@@ -127,6 +132,9 @@ export class Game {
     this.board = document.getElementById("board")!;
     this.garage = new Garage(document.getElementById("garage")!);
     this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis, cfg);
+    this.inventory = new Inventory(document.getElementById("inventory")!);
+    this.inventory.onEquip = (partId, target) => this.net.salvage(partId, target);
+    this.salvageToast = document.getElementById("salvagetoast")!;
     this.bindInput();
     this.connect();
     (window as unknown as Record<string, unknown>).__mech = this; // debug/bot access
@@ -155,6 +163,12 @@ export class Game {
           for (const t of msg.tracers ?? []) this.spawnTracer(t);
           const me = this.playerId ? msg.mechs.find((m) => m.id === this.playerId) : undefined;
           if (me) {
+            this.nearbyIds = this.mirror
+              ? salvageableIds(this.playerId!, this.mirror.body, me.pos, msg)
+              : [];
+            this.salvageToast.style.display =
+              this.nearbyIds.length > 0 && !this.inventory.visible && me.alive ? "block" : "none";
+            if (this.inventory.visible) this.refreshInventory();
             this.serverYaw = me.yaw;
             if (this.needYawSync) {
               // adopt the server's spawn orientation so camera-forward and
@@ -202,12 +216,26 @@ export class Game {
   private onFact(fact: Fact): void {
     if (!this.playerId || !this.mirror) return;
     // own mech: run the full relay — patch, re-judge, HUD flips
+    if ("salvaged" in fact) {
+      if (fact.salvaged.player === this.playerId) {
+        this.mirror.applyFact(fact);
+        if (fact.salvaged.kind !== "plate") {
+          const slot = fact.salvaged.vessel === "arm-l" ? 0 : 1;
+          this.myWeapons[slot] = fact.salvaged.kind;
+          this.activeSlot = slot as 0 | 1;
+        }
+        if (this.inventory.visible) this.refreshInventory();
+      }
+      this.flashFeed(`${fact.salvaged.player} salvaged a ${fact.salvaged.kind}`);
+      return;
+    }
     const victimOf = (f: Fact): string | null =>
       "part_destroyed" in f ? f.part_destroyed.victim : "kill" in f ? f.kill.victim : null;
     if (victimOf(fact) === this.playerId) {
       this.mirror.applyFact(fact);
       if ("kill" in fact) {
         this.dead = true;
+        this.inventory.hide();
         document.exitPointerLock();
         setTimeout(() => this.garage.show("MECH DESTROYED — rebuild and redeploy"), 900);
       }
@@ -243,6 +271,16 @@ export class Game {
       this.pitch = Math.max(-1.3, Math.min(1.3, this.pitch - e.movementY * 0.0025));
     });
     document.addEventListener("keydown", (e) => {
+      if (e.code === "Tab") {
+        e.preventDefault();
+        if (this.playerId && !this.dead) {
+          if (this.inventory.toggle()) {
+            document.exitPointerLock();
+            this.refreshInventory();
+          }
+        }
+        return;
+      }
       this.keys.add(e.code);
       if (e.code === "ShiftLeft") this.dash = true;
       if (e.code === "Digit1" && this.myWeapons[0]) this.activeSlot = 0;
@@ -352,6 +390,42 @@ export class Game {
     return { ...b.snap, mechs };
   }
 
+  private refreshInventory(): void {
+    if (!this.mirror || !this.playerId) return;
+    const snap = this.snapshots[this.snapshots.length - 1]?.snap;
+    if (!snap) return;
+    const me = snap.mechs.find((m) => m.id === this.playerId);
+    const nearby = (snap.parts ?? []).filter((p) => this.nearbyIds.includes(p.id));
+    this.inventory.refresh(this.mirror.body, me?.parts ?? {}, nearby);
+  }
+
+  private partMeshes = new Map<number, THREE.Mesh>();
+
+  private renderDroppedParts(snap: Snapshot): void {
+    const seen = new Set<number>();
+    for (const p of snap.parts ?? []) {
+      seen.add(p.id);
+      let mesh = this.partMeshes.get(p.id);
+      if (!mesh) {
+        const isPlate = p.kind === "plate";
+        mesh = new THREE.Mesh(
+          isPlate ? new THREE.BoxGeometry(1.0, 0.25, 1.0) : new THREE.BoxGeometry(0.5, 0.5, 1.6),
+          new THREE.MeshLambertMaterial({ color: isPlate ? 0x99aabb : 0xffcc55, flatShading: true }),
+        );
+        this.scene.add(mesh);
+        this.partMeshes.set(p.id, mesh);
+      }
+      mesh.position.set(p.pos.x, 0.6 + Math.sin(performance.now() / 400 + p.id) * 0.15, p.pos.z);
+      mesh.rotation.y = performance.now() / 900 + p.id;
+    }
+    for (const [id, mesh] of [...this.partMeshes]) {
+      if (!seen.has(id)) {
+        this.scene.remove(mesh);
+        this.partMeshes.delete(id);
+      }
+    }
+  }
+
   private projectileMeshes: THREE.Mesh[] = [];
   private effects: { obj: THREE.Object3D; until: number; mat: THREE.Material }[] = [];
 
@@ -401,6 +475,7 @@ export class Game {
   };
 
   private renderWorld(snap: Snapshot): void {
+    this.renderDroppedParts(snap);
     const seen = new Set<string>();
     for (const m of snap.mechs) {
       seen.add(m.id);

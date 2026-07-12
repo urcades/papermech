@@ -12,7 +12,8 @@ export type Fact =
   | { part_destroyed: { event_id: number; victim: string; vessel: string; by: string; at_ms: number } }
   | { kill: { event_id: number; killer: string; victim: string; at_ms: number } }
   | { spawn: { event_id: number; player: string; at_ms: number } }
-  | { despawn: { event_id: number; player: string; at_ms: number } };
+  | { despawn: { event_id: number; player: string; at_ms: number } }
+  | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } };
 
 export type MechView = {
   id: string;
@@ -31,6 +32,7 @@ export type Snapshot = {
   mechs: MechView[];
   projectiles: { pos: Vec3; vel: Vec3 }[];
   tracers: { from: Vec3; to: Vec3; hit: boolean }[];
+  parts: { id: number; kind: string; pos: Vec3 }[];
 };
 
 export type ScoreRow = {
@@ -69,6 +71,10 @@ export function encodeInput(seq: number, input: InputState): string {
 
 export function encodeRespawn(body: Body): string {
   return JSON.stringify({ type: "respawn", body });
+}
+
+export function encodeSalvage(partId: number, target: string): string {
+  return JSON.stringify({ type: "salvage", part_id: partId, target });
 }
 
 export function decodeServerMsg(json: string): ServerMsg {

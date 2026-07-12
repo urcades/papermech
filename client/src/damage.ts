@@ -34,6 +34,37 @@ export function factToPatch(fact: Fact, body: Body): PaperfoldDocument | null {
     if (!d.ok) throw new Error(`unlawful part_destroyed diff for ${vessel}`);
     return d.value;
   }
+  if ("salvaged" in fact) {
+    const { part_id, kind, vessel } = fact.salvaged;
+    if (kind === "plate") {
+      return {
+        protocol: PAPERFOLD_PROTOCOL,
+        patch: [
+          {
+            op: "insertElement",
+            vesselId: vessel,
+            index: 0,
+            element: { kind: "armor", type: "plate", id: `salvage-${part_id}` },
+          },
+        ],
+      } as PaperfoldDocument;
+    }
+    // weapon: re-grow the arm vessel, ported to the core, carrying the gun
+    if (vessel in body.vessels) return null; // stale/duplicate fact
+    const coreSide = vessel === "arm-l" ? "left" : "right";
+    const armSide = vessel === "arm-l" ? "right" : "left";
+    const after: Body = structuredClone(body) as Body;
+    (after.vessels as Record<string, unknown>)[vessel] = {
+      ports: { [armSide]: { vessel: "core", side: coreSide } },
+      contains: [{ kind: "weapon", type: kind, id: `salvage-${part_id}` }],
+    };
+    const corePorts = (after.vessels["core"].ports ?? {}) as Record<string, unknown>;
+    corePorts[coreSide] = { vessel, side: armSide };
+    (after.vessels["core"] as { ports?: unknown }).ports = corePorts;
+    const d = diffBodies(body, after);
+    if (!d.ok) throw new Error(`unlawful salvage diff for ${vessel}`);
+    return d.value;
+  }
   if ("kill" in fact) {
     return {
       protocol: PAPERFOLD_PROTOCOL,
