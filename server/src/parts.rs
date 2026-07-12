@@ -168,6 +168,11 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
     let mut cost = chassis.cost();
 
     for (name, vessel) in vessels {
+        // structural hubs exist only to satisfy paperdoll's 4-port-per-vessel
+        // limit; they carry no HP and are not hit targets
+        if name == "hips" || name == "rear" {
+            continue;
+        }
         let base = if name == "core" {
             CORE_HP
         } else if chassis.leg_vessels().contains(&name.as_str()) {
@@ -302,6 +307,16 @@ pub mod tests {
         // garbage
         assert!(derive_spec(&serde_json::json!(null)).is_err());
         assert!(derive_spec(&serde_json::json!({"vessels": 3})).is_err());
+    }
+
+    #[test]
+    fn structural_hubs_carry_no_hp() {
+        let mut b = body("biped", &["mg"], &[]);
+        b["vessels"]["hips"] = json!({});
+        b["vessels"]["rear"] = json!({});
+        let spec = derive_spec(&b).unwrap();
+        assert!(!spec.vessel_hp.contains_key("hips"));
+        assert!(!spec.vessel_hp.contains_key("rear"));
     }
 
     #[test]
