@@ -8,6 +8,9 @@
       html, body { height: 100%; overflow: hidden; background: #14101a; color: #e8e0f0;
         font-family: "Courier New", monospace; }
       canvas { display: block; image-rendering: pixelated; }
+      #lockhint { display: none; position: fixed; left: 50%; top: 60%; transform: translateX(-50%);
+        background: rgba(0,0,0,.6); padding: 6px 14px; font-size: 13px; color: #ffdd66;
+        pointer-events: none; }
       #crosshair { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
         font-size: 18px; color: #ffdd66; pointer-events: none; text-shadow: 0 0 4px #000; }
       #hud { position: fixed; left: 16px; bottom: 16px; pointer-events: none; }
@@ -48,6 +51,7 @@
   <body>
     <div id="app"></div>
     <div id="crosshair">+</div>
+    <div id="lockhint">click to enable mouse-look · Q/E turn · WASD move</div>
     <div id="board"></div>
     <div id="feed"></div>
     <div id="hud"></div>

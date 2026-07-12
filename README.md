@@ -47,7 +47,7 @@ node tools/bot.mjs bruiser mg
 
 ## Controls
 
-WASD move · mouse aim · left/right click fire arms · shift boost-dash
+WASD move · mouse aim (or Q/E to turn) · left/right click fire arms · shift boost-dash
 (intact bipeds only) · click canvas to lock pointer.
 
 ## The game

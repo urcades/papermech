@@ -92,6 +92,8 @@ export class Game {
   private remotes = new Map<string, RemoteMech>();
   private yaw = 0;
   private pitch = 0;
+  private serverYaw = 0;
+  private needYawSync = false;
   private keys = new Set<string>();
   private fire: [boolean, boolean] = [false, false];
   private dash = false;
@@ -124,6 +126,8 @@ export class Game {
     this.garage.onDeploy = (body, cfg) => this.deploy(body, cfg.chassis);
     this.bindInput();
     this.connect();
+    (window as unknown as Record<string, unknown>).__mech = this; // debug/bot access
+
     this.loop();
     setInterval(() => this.pushInput(), 33);
     window.addEventListener("resize", () => this.onResize());
@@ -142,10 +146,22 @@ export class Game {
         case "reject":
           this.garage.show(`server: ${msg.reason}`);
           break;
-        case "snapshot":
+        case "snapshot": {
           this.snapshots.push({ at: performance.now(), snap: msg });
           if (this.snapshots.length > 40) this.snapshots.shift();
+          const me = this.playerId ? msg.mechs.find((m) => m.id === this.playerId) : undefined;
+          if (me) {
+            this.serverYaw = me.yaw;
+            if (this.needYawSync) {
+              // adopt the server's spawn orientation so camera-forward and
+              // movement-forward agree from the first frame
+              this.yaw = me.yaw;
+              this.pitch = me.pitch;
+              this.needYawSync = false;
+            }
+          }
           break;
+        }
         case "event":
           for (const f of msg.facts) this.onFact(f);
           break;
@@ -168,6 +184,7 @@ export class Game {
       this.net.respawn(body);
     }
     this.dead = false;
+    this.needYawSync = true;
     this.fire = [false, false];
     this.dash = false;
     this.keys.clear();
@@ -233,29 +250,35 @@ export class Game {
       if (e.button === 2) this.fire[1] = false;
     });
     document.addEventListener("contextmenu", (e) => e.preventDefault());
+    const hint = document.getElementById("lockhint")!;
+    const refreshHint = () => {
+      const locked = document.pointerLockElement === canvas;
+      hint.style.display = this.playerId && !this.dead && !locked ? "block" : "none";
+    };
+    document.addEventListener("pointerlockchange", refreshHint);
+    document.addEventListener("pointerlockerror", refreshHint);
+    setInterval(refreshHint, 500);
   }
 
   private pushInput(): void {
     if (!this.playerId || this.dead) return;
+    // Q/E turn without the mouse (and as a pointer-lock fallback)
+    if (this.keys.has("KeyQ")) this.yaw += 0.06;
+    if (this.keys.has("KeyE")) this.yaw -= 0.06;
+    const wrap = (a: number) => Math.atan2(Math.sin(a), Math.cos(a));
     const input: InputState = {
       throttle: (this.keys.has("KeyW") ? 1 : 0) + (this.keys.has("KeyS") ? -1 : 0),
-      strafe: (this.keys.has("KeyD") ? 1 : 0) + (this.keys.has("KeyA") ? -1 : 0),
-      turn: 0,
+      // screen-right is the negation of the server's right vector, so D is -1
+      strafe: (this.keys.has("KeyA") ? 1 : 0) + (this.keys.has("KeyD") ? -1 : 0),
+      // self-correcting: send the yaw error vs the server's last known yaw,
+      // so clamped/dropped inputs can never accumulate drift
+      turn: Math.max(-0.5, Math.min(0.5, wrap(this.yaw - this.serverYaw))),
       pitch: this.pitch,
       dash: this.dash,
       fire: this.fire,
     };
-    // mouse yaw is authoritative client-side intent; send as absolute turn delta
-    input.turn = this.pendingTurn();
     this.dash = false;
     this.net.sendInput(input);
-  }
-
-  private lastSentYaw = 0;
-  private pendingTurn(): number {
-    const d = this.yaw - this.lastSentYaw;
-    this.lastSentYaw = this.yaw;
-    return d;
   }
 
   private buildArena(): void {
