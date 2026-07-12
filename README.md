@@ -66,7 +66,7 @@ WASD move · mouse aim · left/right click fire arms · shift boost-dash
 
 ```sh
 cd server && cargo test    # 26 tests: parts, sim, engine + fold views
-npm test                   # 23 tests: garage builds, profiles, patches, mesh
+npm test                   # 20 tests: garage builds, profiles, patches, mesh
 ```
 
 ## Layout
