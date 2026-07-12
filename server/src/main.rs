@@ -1,3 +1,4 @@
+mod sim;
 mod parts;
 mod model;
 fn main() {
