@@ -284,6 +284,14 @@ export class Game {
       this.mirror.applyFact(fact);
       if ("kill" in fact) {
         this.dead = true;
+        // snapshot the life for the death report BEFORE respawn resets the
+        // mirror: initial body + the full patch history (kill included)
+        if (this.myBody) {
+          this.garage.setLastLife({
+            initial: structuredClone(this.myBody) as Body,
+            history: [...this.mirror.history],
+          });
+        }
         this.inventory.hide();
         document.exitPointerLock();
         setTimeout(() => this.garage.show("MECH DESTROYED — rebuild and redeploy"), 900);

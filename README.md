@@ -121,6 +121,14 @@ cap. Salvage deliberately ignores the garage budget — winning fights lets
 your mech outgrow what money can buy. The in-range/claim rules are a
 paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 
+**Death report + killcam scrubber (paperfold as a value):** every patch a
+life produces is retained; on death the whole list is folded into ONE net
+patch with paperfold `composePatches` and summarized on the garage screen
+("lost: arm-l (cannon)", "grafted: mg onto arm-l (salvage)", "status:
+DESTROYED"). A scrubber replays the life with `applyPatch` — drag it to
+watch your paperdoll diagram lose and regrow parts step by step, each step
+captioned from its patch. Change itself, shown to the player as data.
+
 ## Tests
 
 ```sh
