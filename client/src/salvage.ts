@@ -57,6 +57,8 @@ export function salvageableIds(myId: string, myBody: Body, myPos: Vec3, snap: Sn
 
 /** Legal attach targets for a part kind against the observer's live body. */
 export function legalTargets(kind: string, body: Body): string[] {
+  if (kind === "ammo") return ["use"]; // instant: feeds both magazines
+  if (kind === "battery") return ["core"]; // structural module install
   if (kind === "plate") {
     return Object.entries(body.vessels)
       .filter(([name, v]) => {

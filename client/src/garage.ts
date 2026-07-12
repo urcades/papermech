@@ -6,6 +6,9 @@ import type { Body } from "paperdoll";
 import {
   ARMOR_MAX_PER_VESSEL,
   CHASSIS_COST,
+  POWER_MODULE_COST,
+  POWER_MODULE_MAX,
+  WEAPON_BLURB,
   WEAPON_COST,
   armorableVessels,
   buildCost,
@@ -26,7 +29,7 @@ const CHASSIS_BLURB: Record<ChassisKind, string> = {
 
 export class Garage {
   private root: HTMLElement;
-  private cfg: GarageConfig = { chassis: "biped", weapons: ["cannon", null], armor: {} };
+  private cfg: GarageConfig = { chassis: "biped", weapons: ["cannon", null], armor: {}, modules: 0 };
   private preview = new MechPreview();
   onDeploy: (body: Body, cfg: GarageConfig) => void = () => {};
 
@@ -64,7 +67,10 @@ export class Garage {
       ["none", ...Object.keys(WEAPON_COST)]
         .map((w) => {
           const sel = (this.cfg.weapons[slot] ?? "none") === w;
-          const label = w === "none" ? "none" : `${w} ${WEAPON_COST[w as WeaponKind]}pt`;
+          const label =
+            w === "none"
+              ? "none"
+              : `${w} ${WEAPON_COST[w as WeaponKind]}pt <small>${WEAPON_BLURB[w as WeaponKind]}</small>`;
           return `<button data-weapon="${slot}:${w}" class="${sel ? "sel" : ""}">${label}</button>`;
         })
         .join("");
@@ -85,9 +91,12 @@ export class Garage {
         <h2>weapon · left arm</h2><div class="row">${weaponRow(0)}</div>
         <h2>weapon · right arm</h2><div class="row">${weaponRow(1)}</div>
         <h2>armor plates (+50 HP, 50pt, max ${ARMOR_MAX_PER_VESSEL})</h2>${armorRows}
+        <h2>power modules (+50 max energy, −0.5 speed, ${POWER_MODULE_COST}pt, max ${POWER_MODULE_MAX})</h2>
+        <div class="armor-row"><span>core</span>
+          <button data-module="-1">−</button><b>${this.cfg.modules ?? 0}</b><button data-module="+1">+</button></div>
         <p class="budget ${okBudget ? "" : "over"}">${cost} / ${BUDGET} pts</p>
         <button id="deploy" ${okBudget && okProfile ? "" : "disabled"}>DEPLOY</button>
-        <p class="hint">WASD move · mouse aim · click fire · 1/2 switch weapon · shift dash</p>
+        <p class="hint">WASD move · mouse aim · click fire (hold to charge lasers) · 1/2 weapons · space jump · 2×space jets · shift dash</p>
       </div>`;
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-chassis]").forEach((b) => {
@@ -109,6 +118,13 @@ export class Garage {
         const [v, d] = b.dataset.armor!.split(":");
         const next = (this.cfg.armor[v] ?? 0) + Number(d);
         this.cfg.armor[v] = Math.max(0, Math.min(ARMOR_MAX_PER_VESSEL, next));
+        this.render();
+      };
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-module]").forEach((b) => {
+      b.onclick = () => {
+        const next = (this.cfg.modules ?? 0) + Number(b.dataset.module);
+        this.cfg.modules = Math.max(0, Math.min(POWER_MODULE_MAX, next));
         this.render();
       };
     });

@@ -7,10 +7,32 @@ import type { Body, Vessel, ContainedElement } from "paperdoll";
 import { PAPER_DOLL_PROTOCOL, parseDocument } from "paperdoll";
 
 export type ChassisKind = "biped" | "quad" | "tracked";
-export type WeaponKind = "mg" | "cannon" | "rocket";
+export type WeaponKind = "mg" | "cannon" | "rocket" | "blade" | "burst" | "laser" | "smg" | "aegis";
 
 export const CHASSIS_COST: Record<ChassisKind, number> = { biped: 300, quad: 400, tracked: 350 };
-export const WEAPON_COST: Record<WeaponKind, number> = { mg: 150, cannon: 250, rocket: 300 };
+export const WEAPON_COST: Record<WeaponKind, number> = {
+  mg: 150,
+  smg: 150,
+  blade: 200,
+  burst: 200,
+  cannon: 250,
+  rocket: 300,
+  aegis: 300,
+  laser: 350,
+};
+export const WEAPON_BLURB: Record<WeaponKind, string> = {
+  mg: "hitscan, steady",
+  smg: "hitscan, hosepipe",
+  blade: "melee arc, energy",
+  burst: "3-slug volley",
+  cannon: "hitscan, heavy",
+  rocket: "splash projectile",
+  aegis: "2.5s damage bubble",
+  laser: "hold to charge",
+};
+export const BALLISTIC: WeaponKind[] = ["mg", "smg", "burst", "cannon", "rocket"];
+export const POWER_MODULE_COST = 100;
+export const POWER_MODULE_MAX = 2;
 export const ARMOR_PLATE_COST = 50;
 export const ARMOR_MAX_PER_VESSEL = 4;
 
@@ -30,12 +52,15 @@ export type GarageConfig = {
   weapons: [WeaponKind | null, WeaponKind | null];
   /** vessel name -> plate count (0..4) */
   armor: Record<string, number>;
+  /** heavy power modules in the core: +50 max energy, -0.5 speed each */
+  modules?: number;
 };
 
 export function buildCost(cfg: GarageConfig): number {
   let cost = CHASSIS_COST[cfg.chassis];
   for (const w of cfg.weapons) if (w) cost += WEAPON_COST[w];
   for (const n of Object.values(cfg.armor)) cost += n * ARMOR_PLATE_COST;
+  cost += (cfg.modules ?? 0) * POWER_MODULE_COST;
   return cost;
 }
 
@@ -46,7 +71,12 @@ function armorPlates(vessel: string, n: number): ContainedElement[] {
 export function buildMech(cfg: GarageConfig): Body {
   const armorOf = (v: string) => armorPlates(v, cfg.armor[v] ?? 0);
   const vessels: Record<string, Vessel> = {};
-  const core: Vessel = { ports: {}, contains: armorOf("core") };
+  const modules: ContainedElement[] = Array.from({ length: cfg.modules ?? 0 }, (_, i) => ({
+    kind: "module",
+    type: "power",
+    id: `power-${i}`,
+  }));
+  const core: Vessel = { ports: {}, contains: [...armorOf("core"), ...modules] };
   vessels["core"] = core;
 
   // weapon arms: slot 0 on the left, slot 1 on the right

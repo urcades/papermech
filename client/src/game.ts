@@ -37,10 +37,25 @@ type TimedSnapshot = { at: number; snap: Snapshot };
 class RemoteMech {
   group: THREE.Group;
   private vesselKey = "";
+  private bubble: THREE.Mesh | null = null;
 
   constructor(private scene: THREE.Scene, private tint: number) {
     this.group = new THREE.Group();
     scene.add(this.group);
+  }
+
+  setShield(on: boolean): void {
+    if (on && !this.bubble) {
+      this.bubble = new THREE.Mesh(
+        new THREE.SphereGeometry(3.6, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0x66ccff, transparent: true, opacity: 0.22 }),
+      );
+      this.bubble.position.y = 2.4;
+      this.group.add(this.bubble);
+    } else if (!on && this.bubble) {
+      this.group.remove(this.bubble);
+      this.bubble = null;
+    }
   }
 
   /** Rebuild geometry only when the vessel set changes (i.e. a part fell off). */
@@ -99,6 +114,9 @@ export class Game {
   private keys = new Set<string>();
   private fire: [boolean, boolean] = [false, false];
   private mouseFire = false;
+  private jumpQueued = false;
+  private jetHeld = false;
+  private lastSpaceDown = 0;
   private activeSlot: 0 | 1 = 0;
   private myWeapons: [string | null, string | null] = [null, null];
   private dash = false;
@@ -271,6 +289,17 @@ export class Game {
       this.pitch = Math.max(-1.3, Math.min(1.3, this.pitch - e.movementY * 0.0025));
     });
     document.addEventListener("keydown", (e) => {
+      if (e.code === "Space" && !e.repeat) {
+        e.preventDefault();
+        const now = performance.now();
+        if (now - this.lastSpaceDown < 300) {
+          this.jetHeld = true; // double-tap: thrusters while held
+        } else {
+          this.jumpQueued = true;
+        }
+        this.lastSpaceDown = now;
+        return;
+      }
       if (e.code === "Tab") {
         e.preventDefault();
         if (this.playerId && !this.dead) {
@@ -286,7 +315,10 @@ export class Game {
       if (e.code === "Digit1" && this.myWeapons[0]) this.activeSlot = 0;
       if (e.code === "Digit2" && this.myWeapons[1]) this.activeSlot = 1;
     });
-    document.addEventListener("keyup", (e) => this.keys.delete(e.code));
+    document.addEventListener("keyup", (e) => {
+      if (e.code === "Space") this.jetHeld = false;
+      this.keys.delete(e.code);
+    });
     document.addEventListener("mousedown", (e) => {
       if (document.pointerLockElement !== canvas) return;
       if (e.button === 0 || e.button === 2) this.mouseFire = true;
@@ -320,9 +352,12 @@ export class Game {
       turn: Math.max(-0.5, Math.min(0.5, wrap(this.yaw - this.serverYaw))),
       pitch: this.pitch,
       dash: this.dash,
+      jump: this.jumpQueued,
+      jet: this.jetHeld,
       fire: [this.activeSlot === 0 && this.mouseFire, this.activeSlot === 1 && this.mouseFire],
     };
     this.dash = false;
+    this.jumpQueued = false;
     this.net.sendInput(input);
   }
 
@@ -383,7 +418,7 @@ export class Game {
       if (!ma) return mb;
       return {
         ...mb,
-        pos: { x: lerp(ma.pos.x, mb.pos.x), y: 0, z: lerp(ma.pos.z, mb.pos.z) },
+        pos: { x: lerp(ma.pos.x, mb.pos.x), y: lerp(ma.pos.y, mb.pos.y), z: lerp(ma.pos.z, mb.pos.z) },
         yaw: lerp(ma.yaw, mb.yaw),
       };
     });
@@ -430,17 +465,23 @@ export class Game {
   private effects: { obj: THREE.Object3D; until: number; mat: THREE.Material }[] = [];
 
   /** A hitscan beam that fades out fast, plus an impact spark on hit. */
-  private spawnTracer(t: { from: { x: number; y: number; z: number }; to: { x: number; y: number; z: number }; hit: boolean }): void {
+  private spawnTracer(t: { from: { x: number; y: number; z: number }; to: { x: number; y: number; z: number }; hit: boolean; kind?: string }): void {
     const from = new THREE.Vector3(t.from.x, t.from.y, t.from.z);
     const to = new THREE.Vector3(t.to.x, t.to.y, t.to.z);
     const len = from.distanceTo(to);
     if (len < 0.01) return;
-    const beamMat = new THREE.MeshBasicMaterial({ color: 0xffee88, transparent: true, opacity: 0.9 });
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, len), beamMat);
+    const style =
+      t.kind === "laser"
+        ? { color: 0xff5566, w: 0.28, ttl: 220 }
+        : t.kind === "blade"
+          ? { color: 0x66ffee, w: 0.5, ttl: 160 }
+          : { color: 0xffee88, w: 0.07, ttl: 110 };
+    const beamMat = new THREE.MeshBasicMaterial({ color: style.color, transparent: true, opacity: 0.9 });
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(style.w, style.w, len), beamMat);
     beam.position.copy(from.clone().add(to).multiplyScalar(0.5));
     beam.lookAt(to);
     this.scene.add(beam);
-    this.effects.push({ obj: beam, until: performance.now() + 110, mat: beamMat });
+    this.effects.push({ obj: beam, until: performance.now() + style.ttl, mat: beamMat });
     if (t.hit) {
       const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffaa33, transparent: true, opacity: 1 });
       const spark = new THREE.Mesh(new THREE.SphereGeometry(0.55, 6, 4), sparkMat);
@@ -482,7 +523,7 @@ export class Game {
       if (m.id === this.playerId) {
         // first-person: camera at core height, own mesh hidden
         const h = CORE_HEIGHT[(m.chassis as ChassisKind) ?? "biped"];
-        this.camera.position.set(m.pos.x, h + 0.4, m.pos.z);
+        this.camera.position.set(m.pos.x, m.pos.y + h + 0.4, m.pos.z);
         this.camera.rotation.order = "YXZ";
         this.camera.rotation.y = this.yaw + Math.PI; // three.js -z forward vs our +z
         this.camera.rotation.x = this.pitch;
@@ -495,8 +536,9 @@ export class Game {
         this.remotes.set(m.id, r);
       }
       r.sync(m);
-      r.group.position.set(m.pos.x, 0, m.pos.z);
+      r.group.position.set(m.pos.x, m.pos.y, m.pos.z);
       r.group.rotation.y = m.yaw;
+      r.setShield(m.shielded);
     }
     for (const [id, r] of [...this.remotes]) {
       if (!seen.has(id)) {
@@ -527,9 +569,17 @@ export class Game {
         if (!w) return "";
         const severed = this.mirror && !(arms[i] in this.mirror.body.vessels);
         const cls = [i === this.activeSlot ? "active" : "", severed ? "severed" : ""].join(" ");
-        return `<span class="weapon ${cls}">[${i + 1}] ${w}</span>`;
+        const ammo = me.ammo?.[i];
+        const ammoTag = ammo === null || ammo === undefined ? "" : ` <small>${ammo}</small>`;
+        return `<span class="weapon ${cls}">[${i + 1}] ${w}${ammoTag}</span>`;
       })
       .join("");
+    const epct = me.energy_max > 0 ? (me.energy / me.energy_max) * 100 : 0;
+    const meters = `
+      <div class="meter"><span>EN</span><div class="bar"><div class="fill en" style="width:${epct.toFixed(0)}%"></div></div>
+        <small>${Math.round(me.energy)}/${Math.round(me.energy_max)}</small></div>
+      ${me.charge > 0 ? `<div class="meter"><span>CHG</span><div class="bar"><div class="fill chg" style="width:${(me.charge * 100).toFixed(0)}%"></div></div></div>` : ""}
+      ${me.shielded ? `<div class="shielded">AEGIS ACTIVE</div>` : ""}`;
     const parts = Object.entries(me.parts)
       .map(([v, hp]) => `<div class="part"><span>${v}</span><span>${hp}</span></div>`)
       .join("");
@@ -538,7 +588,7 @@ export class Game {
           .map((s) => `<div class="warn">${s}</div>`)
           .join("")
       : "";
-    this.hud.innerHTML = `${status}<div class="weapons">${weaponRow}</div><div class="parts">${parts}</div>`;
+    this.hud.innerHTML = `${status}${meters}<div class="weapons">${weaponRow}</div><div class="parts">${parts}</div>`;
   }
 
   private onResize(): void {

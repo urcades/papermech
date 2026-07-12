@@ -36,6 +36,20 @@ export function factToPatch(fact: Fact, body: Body): PaperfoldDocument | null {
   }
   if ("salvaged" in fact) {
     const { part_id, kind, vessel } = fact.salvaged;
+    if (kind === "ammo") return null; // consumable: numeric only, no structure
+    if (kind === "battery") {
+      return {
+        protocol: PAPERFOLD_PROTOCOL,
+        patch: [
+          {
+            op: "insertElement",
+            vesselId: "core",
+            index: 0,
+            element: { kind: "module", type: "battery", id: `salvage-${part_id}` },
+          },
+        ],
+      } as PaperfoldDocument;
+    }
     if (kind === "plate") {
       return {
         protocol: PAPERFOLD_PROTOCOL,

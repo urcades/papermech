@@ -25,13 +25,18 @@ export type MechView = {
   parts: Record<string, number>;
   alive: boolean;
   chassis: string;
+  energy: number;
+  energy_max: number;
+  ammo: [number | null, number | null];
+  shielded: boolean;
+  charge: number;
 };
 
 export type Snapshot = {
   now_ms: number;
   mechs: MechView[];
   projectiles: { pos: Vec3; vel: Vec3 }[];
-  tracers: { from: Vec3; to: Vec3; hit: boolean }[];
+  tracers: { from: Vec3; to: Vec3; hit: boolean; kind: string }[];
   parts: { id: number; kind: string; pos: Vec3 }[];
 };
 
@@ -58,6 +63,8 @@ export type InputState = {
   turn: number;
   pitch: number;
   dash: boolean;
+  jump: boolean;
+  jet: boolean;
   fire: [boolean, boolean];
 };
 
