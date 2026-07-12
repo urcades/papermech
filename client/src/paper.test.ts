@@ -1,0 +1,134 @@
+import { describe, expect, test } from "vitest";
+import { applyPatch, canonicalizeBody, invertPatch } from "paperfold";
+import type { Body } from "paperdoll";
+
+import { MechMirror, factToPatch } from "./damage";
+import { buildCost, buildMech, validateBody, type ChassisKind, type GarageConfig } from "./mech";
+import { isAlive, isArmed, isDeployable, isMobile, statusLines } from "./profiles";
+import { decodeServerMsg, encodeInput, encodeJoin, encodeRespawn } from "./protocol";
+import type { Fact } from "./protocol";
+
+const cfg = (chassis: ChassisKind, w0: GarageConfig["weapons"][0] = "cannon", w1: GarageConfig["weapons"][1] = null): GarageConfig => ({
+  chassis,
+  weapons: [w0, w1],
+  armor: {},
+});
+
+const canon = (b: Body) => {
+  const c = canonicalizeBody(b);
+  return JSON.parse(
+    JSON.stringify(c, (_k, v) =>
+      v && typeof v === "object" && !Array.isArray(v)
+        ? Object.fromEntries(Object.entries(v).sort(([a], [b2]) => a.localeCompare(b2)))
+        : v,
+    ),
+  );
+};
+
+const partDestroyed = (vessel: string): Fact => ({
+  part_destroyed: { event_id: 1, victim: "p1", vessel, by: "p2", at_ms: 0 },
+});
+const killFact: Fact = { kill: { event_id: 2, killer: "p2", victim: "p1", at_ms: 0 } };
+
+describe("protocol", () => {
+  test("encoders match the wire shapes", () => {
+    const body = buildMech(cfg("biped"));
+    expect(JSON.parse(encodeJoin("ed", body))).toMatchObject({ type: "join", name: "ed" });
+    const input = JSON.parse(
+      encodeInput(7, { throttle: 1, strafe: 0, turn: -0.02, pitch: 0.01, dash: false, fire: [true, false] }),
+    );
+    expect(input).toMatchObject({ type: "input", seq: 7, throttle: 1, fire: [true, false] });
+    expect(JSON.parse(encodeRespawn(body)).type).toBe("respawn");
+    const msg = decodeServerMsg('{"type":"welcome","player_id":"p1"}');
+    expect(msg.type).toBe("welcome");
+  });
+});
+
+describe("mech garage builds", () => {
+  const chassis: ChassisKind[] = ["biped", "quad", "tracked"];
+
+  test.each(chassis)("%s builds a paperdoll-valid body", (c) => {
+    expect(validateBody(buildMech(cfg(c, "mg", "rocket")))).toEqual([]);
+    expect(validateBody(buildMech(cfg(c, null as never, null)))).toEqual([]);
+  });
+
+  test("cost matches the parts table", () => {
+    expect(buildCost(cfg("biped", "mg", "cannon"))).toBe(300 + 150 + 250);
+    expect(buildCost({ chassis: "quad", weapons: ["rocket", null], armor: { core: 2, "leg-fl": 1 } })).toBe(
+      400 + 300 + 3 * 50,
+    );
+  });
+
+  test.each(chassis)("%s build is deployable, alive, mobile, armed", (c) => {
+    const body = buildMech(cfg(c, "cannon", null));
+    expect(isDeployable(body)).toBe(true);
+    expect(isAlive(body)).toBe(true);
+    expect(isMobile(body, c)).toBe(true);
+    expect(isArmed(body)).toBe(true);
+  });
+});
+
+describe("papermold judgments flip on structure", () => {
+  test("losing all legs fails mobile; one biped leg left is still mobile", () => {
+    const m = new MechMirror(buildMech(cfg("biped")));
+    m.applyFact(partDestroyed("leg-l"));
+    expect(isMobile(m.body, "biped")).toBe(true);
+    m.applyFact(partDestroyed("leg-r"));
+    expect(isMobile(m.body, "biped")).toBe(false);
+    expect(isDeployable(m.body)).toBe(false); // no locomotion at all
+  });
+
+  test("severed arm takes its weapon: armed flips", () => {
+    const m = new MechMirror(buildMech(cfg("biped", "cannon", null)));
+    expect(isArmed(m.body)).toBe(true);
+    m.applyFact(partDestroyed("arm-l"));
+    expect(isArmed(m.body)).toBe(false);
+    expect("arm-l" in m.body.vessels).toBe(false);
+  });
+
+  test("kill inserts dead status; alive flips; statusLines reports", () => {
+    const m = new MechMirror(buildMech(cfg("tracked")));
+    m.applyFact(killFact);
+    expect(isAlive(m.body)).toBe(false);
+    expect(statusLines(m.body, "tracked")).toEqual(["CORE DESTROYED"]);
+  });
+});
+
+describe("damage relay patches", () => {
+  test("every structural fact maps to a lawful patch and inverts to identity", () => {
+    for (const fact of [partDestroyed("leg-r"), partDestroyed("arm-l"), killFact]) {
+      const body = buildMech(cfg("biped", "cannon", "mg"));
+      const patch = factToPatch(fact, body)!;
+      expect(patch).not.toBeNull();
+      const fwd = applyPatch(body, patch);
+      expect(fwd.ok).toBe(true);
+      if (!fwd.ok) continue;
+      expect(validateBody(fwd.value)).toEqual([]);
+      const back = applyPatch(fwd.value, invertPatch(patch));
+      expect(back.ok).toBe(true);
+      if (back.ok) expect(canon(back.value)).toEqual(canon(body));
+    }
+  });
+
+  test("non-structural facts patch nothing", () => {
+    const body = buildMech(cfg("quad"));
+    expect(factToPatch({ damage: { event_id: 1, shooter: "a", victim: "b", vessel: "core", amount: 8, at_ms: 0 } }, body)).toBeNull();
+    expect(factToPatch({ spawn: { event_id: 1, player: "a", at_ms: 0 } }, body)).toBeNull();
+  });
+
+  test("history accumulates and respawn resets it", () => {
+    const m = new MechMirror(buildMech(cfg("quad", "mg", null)));
+    m.applyFact(partDestroyed("leg-fl"));
+    m.applyFact(partDestroyed("leg-fr"));
+    expect(m.history.length).toBe(2);
+    m.respawn(buildMech(cfg("tracked")));
+    expect(m.history.length).toBe(0);
+    expect("treads" in m.body.vessels).toBe(true);
+  });
+
+  test("destroying an already-missing vessel is a no-op", () => {
+    const m = new MechMirror(buildMech(cfg("biped")));
+    m.applyFact(partDestroyed("leg-l"));
+    expect(m.applyFact(partDestroyed("leg-l"))).toBe(false);
+  });
+});

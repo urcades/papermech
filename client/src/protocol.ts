@@ -1,0 +1,75 @@
+// Wire types — mirrors server/src/model.rs. Facts are externally tagged
+// ({"damage": {...}}) because fold's storage encoding requires it.
+
+import type { Body } from "paperdoll";
+
+export const BUDGET = 1000;
+
+export type Vec3 = { x: number; y: number; z: number };
+
+export type Fact =
+  | { damage: { event_id: number; shooter: string; victim: string; vessel: string; amount: number; at_ms: number } }
+  | { part_destroyed: { event_id: number; victim: string; vessel: string; by: string; at_ms: number } }
+  | { kill: { event_id: number; killer: string; victim: string; at_ms: number } }
+  | { spawn: { event_id: number; player: string; at_ms: number } }
+  | { despawn: { event_id: number; player: string; at_ms: number } };
+
+export type MechView = {
+  id: string;
+  name: string;
+  pos: Vec3;
+  yaw: number;
+  pitch: number;
+  vel: Vec3;
+  parts: Record<string, number>;
+  alive: boolean;
+  chassis: string;
+};
+
+export type Snapshot = {
+  now_ms: number;
+  mechs: MechView[];
+  projectiles: { pos: Vec3; vel: Vec3 }[];
+};
+
+export type ScoreRow = {
+  player: string;
+  kills: number;
+  deaths: number;
+  damage_dealt: number;
+  parts_lost: number;
+};
+
+export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[] };
+
+export type ServerMsg =
+  | ({ type: "welcome" } & { player_id: string })
+  | ({ type: "snapshot" } & Snapshot)
+  | { type: "event"; facts: Fact[] }
+  | ({ type: "gamestate" } & GameStateView)
+  | { type: "reject"; reason: string };
+
+export type InputState = {
+  throttle: number;
+  strafe: number;
+  turn: number;
+  pitch: number;
+  dash: boolean;
+  fire: [boolean, boolean];
+};
+
+export function encodeJoin(name: string, body: Body): string {
+  return JSON.stringify({ type: "join", name, body });
+}
+
+export function encodeInput(seq: number, input: InputState): string {
+  return JSON.stringify({ type: "input", seq, ...input });
+}
+
+export function encodeRespawn(body: Body): string {
+  return JSON.stringify({ type: "respawn", body });
+}
+
+export function decodeServerMsg(json: string): ServerMsg {
+  return JSON.parse(json) as ServerMsg;
+}
