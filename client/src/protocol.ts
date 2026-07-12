@@ -30,6 +30,7 @@ export type Snapshot = {
   now_ms: number;
   mechs: MechView[];
   projectiles: { pos: Vec3; vel: Vec3 }[];
+  tracers: { from: Vec3; to: Vec3; hit: boolean }[];
 };
 
 export type ScoreRow = {

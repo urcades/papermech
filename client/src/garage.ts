@@ -14,6 +14,7 @@ import {
   type GarageConfig,
   type WeaponKind,
 } from "./mech";
+import { MechPreview } from "./preview";
 import { isDeployable } from "./profiles";
 import { BUDGET } from "./protocol";
 
@@ -26,6 +27,7 @@ const CHASSIS_BLURB: Record<ChassisKind, string> = {
 export class Garage {
   private root: HTMLElement;
   private cfg: GarageConfig = { chassis: "biped", weapons: ["cannon", null], armor: {} };
+  private preview = new MechPreview();
   onDeploy: (body: Body, cfg: GarageConfig) => void = () => {};
 
   constructor(root: HTMLElement) {
@@ -78,6 +80,7 @@ export class Garage {
       <div class="garage-panel">
         <h1>GARAGE</h1>
         ${note ? `<p class="note">${note}</p>` : ""}
+        <div id="preview"></div>
         <h2>chassis</h2><div class="row">${chassisButtons}</div>
         <h2>weapon · left arm</h2><div class="row">${weaponRow(0)}</div>
         <h2>weapon · right arm</h2><div class="row">${weaponRow(1)}</div>
@@ -111,5 +114,8 @@ export class Garage {
     });
     const deploy = this.root.querySelector<HTMLButtonElement>("#deploy")!;
     deploy.onclick = () => this.onDeploy(buildMech(this.cfg), this.cfg);
+    // the preview canvas survives re-renders; re-attach and show this build
+    this.root.querySelector("#preview")!.appendChild(this.preview.canvas);
+    this.preview.setBody(body, this.cfg.chassis);
   }
 }

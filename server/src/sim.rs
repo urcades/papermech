@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{ARENA_HALF, DASH_COOLDOWN_MS, DASH_IMPULSE, Fact, InputState, Vec3};
+use crate::model::{ARENA_HALF, DASH_COOLDOWN_MS, DASH_IMPULSE, Fact, InputState, TracerView, Vec3};
 use crate::parts::MechSpec;
 
 const MECH_RADIUS: f64 = 1.0;
@@ -131,8 +131,10 @@ impl Mech {
         };
         match vessel {
             "core" => at(0.0, h, 0.0, 1.0, 1.0, 1.0),
-            "arm-l" => at(-1.5, h, 0.0, 0.5, 0.5, 1.0),
-            "arm-r" => at(1.5, h, 0.0, 0.5, 0.5, 1.0),
+            // world +x renders screen-left for the wielder, so the LEFT arm
+            // lives at +x (and reads correctly mirrored on facing mechs)
+            "arm-l" => at(1.5, h, 0.0, 0.5, 0.5, 1.0),
+            "arm-r" => at(-1.5, h, 0.0, 0.5, 0.5, 1.0),
             "leg-l" => at(-0.6, 1.5, 0.0, 0.4, 1.5, 0.4),
             "leg-r" => at(0.6, 1.5, 0.0, 0.4, 1.5, 0.4),
             "leg-fl" => at(-1.2, 1.25, 1.2, 0.4, 1.25, 0.4),
@@ -158,6 +160,7 @@ pub struct World {
     mechs: BTreeMap<String, Mech>,
     projectiles: Vec<Projectile>,
     obstacles: Vec<Aabb>,
+    tracers: Vec<TracerView>,
     pub now_ms: u64,
     next_event_id: u64,
 }
@@ -182,7 +185,7 @@ pub fn arena_obstacles() -> Vec<Aabb> {
 
 impl World {
     pub fn new(obstacles: Vec<Aabb>) -> World {
-        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, now_ms: 0, next_event_id: 0 }
+        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, tracers: Vec::new(), now_ms: 0, next_event_id: 0 }
     }
 
     pub fn obstacles(&self) -> &[Aabb] {
@@ -250,9 +253,15 @@ impl World {
         id
     }
 
+    /// Hitscan lines fired during the last `step`, cleared on read.
+    pub fn take_tracers(&mut self) -> Vec<TracerView> {
+        std::mem::take(&mut self.tracers)
+    }
+
     pub fn step(&mut self, now_ms: u64) -> Vec<Fact> {
         let dt = (now_ms.saturating_sub(self.now_ms)) as f64 / 1000.0;
         self.now_ms = now_ms;
+        self.tracers.clear();
         let mut facts = Vec::new();
 
         self.step_movement(dt, now_ms);
@@ -357,16 +366,33 @@ impl World {
                     continue;
                 }
                 self.mechs.get_mut(&id).unwrap().next_fire_ms[slot] = now_ms + stats.refire_ms;
+                // gameplay ray casts from the eye; the tracer draws from the
+                // weapon arm's muzzle so shots visibly come from the gun
+                let muzzle = self.mechs[&id].vessel_aabb(vessel).center().add(dir.scale(1.2));
                 match stats.projectile {
                     None => {
-                        if let Some((_, victim, vessel_hit)) = self.raycast(eye, dir, 500.0, &id) {
+                        let hit = self.raycast(eye, dir, 500.0, &id);
+                        let obstacle_t = self
+                            .obstacles
+                            .iter()
+                            .filter_map(|o| o.ray_hit(eye, dir, 500.0))
+                            .fold(f64::INFINITY, f64::min);
+                        let end_t = hit.as_ref().map(|(t, _, _)| *t).unwrap_or(obstacle_t.min(500.0));
+                        self.tracers.push(TracerView {
+                            from: muzzle,
+                            to: eye.add(dir.scale(end_t)),
+                            hit: hit.is_some(),
+                        });
+                        if let Some((_, victim, vessel_hit)) = hit {
                             hits.push((id.clone(), victim, vessel_hit, stats.damage));
                         }
                     }
                     Some(p) => {
+                        // rockets fly true to the crosshair: spawn on the eye
+                        // ray (nudged forward), not at the arm offset
                         self.projectiles.push(Projectile {
                             owner: id.clone(),
-                            pos: eye,
+                            pos: eye.add(dir.scale(1.5)),
                             vel: dir.scale(p.speed),
                             damage: stats.damage,
                             splash_radius: p.splash_radius,
@@ -659,6 +685,39 @@ mod tests {
         w.step(w.now_ms + 50);
         assert_eq!(w.mech("b").unwrap().pos, pos);
         
+    }
+
+    #[test]
+    fn hitscan_emits_a_tracer_ending_at_the_hit() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        spawn(&mut w, "b", "biped", &[], (0.0, 20.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        tick(&mut w, "a", inp);
+        let tracers = w.take_tracers();
+        assert_eq!(tracers.len(), 1);
+        let t = &tracers[0];
+        assert!(t.hit);
+        // arm-l muzzle: arm center (1.5, 3, 0) nudged 1.2 along the aim dir
+        assert_eq!((t.from.x, t.from.y, t.from.z), (1.5, 3.0, 1.2));
+        // b's core box starts at z = 19
+        assert!((t.to.z - 19.0).abs() < 1e-9, "to.z = {}", t.to.z);
+        // second read is empty (cleared)
+        assert!(w.take_tracers().is_empty());
+    }
+
+    #[test]
+    fn missed_shot_tracer_runs_to_max_range_and_misses() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        tick(&mut w, "a", inp);
+        let tracers = w.take_tracers();
+        assert_eq!(tracers.len(), 1);
+        assert!(!tracers[0].hit);
+        assert_eq!(tracers[0].to.z, 500.0);
     }
 
     #[test]

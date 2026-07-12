@@ -103,11 +103,20 @@ pub struct ProjectileView {
     pub vel: Vec3,
 }
 
+/// One hitscan shot this tick, for client tracer rendering only.
+#[derive(Debug, Clone, Serialize)]
+pub struct TracerView {
+    pub from: Vec3,
+    pub to: Vec3,
+    pub hit: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub now_ms: u64,
     pub mechs: Vec<MechView>,
     pub projectiles: Vec<ProjectileView>,
+    pub tracers: Vec<TracerView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]

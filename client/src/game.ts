@@ -149,6 +149,7 @@ export class Game {
         case "snapshot": {
           this.snapshots.push({ at: performance.now(), snap: msg });
           if (this.snapshots.length > 40) this.snapshots.shift();
+          for (const t of msg.tracers ?? []) this.spawnTracer(t);
           const me = this.playerId ? msg.mechs.find((m) => m.id === this.playerId) : undefined;
           if (me) {
             this.serverYaw = me.yaw;
@@ -346,9 +347,45 @@ export class Game {
   }
 
   private projectileMeshes: THREE.Mesh[] = [];
+  private effects: { obj: THREE.Object3D; until: number; mat: THREE.Material }[] = [];
+
+  /** A hitscan beam that fades out fast, plus an impact spark on hit. */
+  private spawnTracer(t: { from: { x: number; y: number; z: number }; to: { x: number; y: number; z: number }; hit: boolean }): void {
+    const from = new THREE.Vector3(t.from.x, t.from.y, t.from.z);
+    const to = new THREE.Vector3(t.to.x, t.to.y, t.to.z);
+    const len = from.distanceTo(to);
+    if (len < 0.01) return;
+    const beamMat = new THREE.MeshBasicMaterial({ color: 0xffee88, transparent: true, opacity: 0.9 });
+    const beam = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.07, len), beamMat);
+    beam.position.copy(from.clone().add(to).multiplyScalar(0.5));
+    beam.lookAt(to);
+    this.scene.add(beam);
+    this.effects.push({ obj: beam, until: performance.now() + 110, mat: beamMat });
+    if (t.hit) {
+      const sparkMat = new THREE.MeshBasicMaterial({ color: 0xffaa33, transparent: true, opacity: 1 });
+      const spark = new THREE.Mesh(new THREE.SphereGeometry(0.55, 6, 4), sparkMat);
+      spark.position.copy(to);
+      this.scene.add(spark);
+      this.effects.push({ obj: spark, until: performance.now() + 220, mat: sparkMat });
+    }
+  }
+
+  private cullEffects(): void {
+    const now = performance.now();
+    this.effects = this.effects.filter((e) => {
+      const life = e.until - now;
+      if (life <= 0) {
+        this.scene.remove(e.obj);
+        return false;
+      }
+      (e.mat as THREE.MeshBasicMaterial).opacity = Math.min(1, life / 120);
+      return true;
+    });
+  }
 
   private loop = (): void => {
     requestAnimationFrame(this.loop);
+    this.cullEffects();
     const snap = this.interpolated();
     if (snap) this.renderWorld(snap);
     this.renderer.setRenderTarget(this.target);

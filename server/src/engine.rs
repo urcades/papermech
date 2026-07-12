@@ -212,6 +212,7 @@ impl Engine {
 
     fn tick(&mut self, now_ms: u64) -> Vec<Outbound> {
         let mut facts = self.world.step(now_ms);
+        let tracers = self.world.take_tracers();
         // re-stamp sim event ids into the engine's id space so restarts never collide
         for f in &mut facts {
             let id = self.fact_id();
@@ -223,7 +224,7 @@ impl Engine {
                 | Fact::Despawn { event_id, .. } => *event_id = id,
             }
         }
-        let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot()))];
+        let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
         if !facts.is_empty() {
             self.st.wtx(|tx| {
                 for f in &facts {
@@ -237,7 +238,12 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_with(Vec::new())
+    }
+
+    pub fn snapshot_with(&self, tracers: Vec<TracerView>) -> Snapshot {
         Snapshot {
+            tracers,
             now_ms: self.world.now_ms,
             mechs: self
                 .world

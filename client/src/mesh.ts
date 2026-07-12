@@ -17,8 +17,9 @@ export function vesselBox(vessel: string, chassis: ChassisKind): Box {
   const h = CORE_HEIGHT[chassis];
   const table: Record<string, Box> = {
     core: { x: 0, y: h, z: 0, hx: 1, hy: 1, hz: 1 },
-    "arm-l": { x: -1.5, y: h, z: 0, hx: 0.5, hy: 0.5, hz: 1 },
-    "arm-r": { x: 1.5, y: h, z: 0, hx: 0.5, hy: 0.5, hz: 1 },
+    // +x renders screen-left for the wielder; matches sim.rs hitboxes
+    "arm-l": { x: 1.5, y: h, z: 0, hx: 0.5, hy: 0.5, hz: 1 },
+    "arm-r": { x: -1.5, y: h, z: 0, hx: 0.5, hy: 0.5, hz: 1 },
     "leg-l": { x: -0.6, y: 1.5, z: 0, hx: 0.4, hy: 1.5, hz: 0.4 },
     "leg-r": { x: 0.6, y: 1.5, z: 0, hx: 0.4, hy: 1.5, hz: 0.4 },
     "leg-fl": { x: -1.2, y: 1.25, z: 1.2, hx: 0.4, hy: 1.25, hz: 0.4 },
