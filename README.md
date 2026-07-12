@@ -8,7 +8,8 @@ designed for:
 
 - **paper\*** (TypeScript): mechs are [paperdoll](https://github.com/urcades/paperdoll)
   containment graphs; damage is **paperfold** patches; "alive / legless /
-  disarmed" are **papermold** conformance judgments, not scripted flags.
+  disarmed" are **papermold** conformance judgments, not scripted flags;
+  salvage claims are **paperchain** relations with declared laws.
 - **bogkit** (Rust): the server's scoreboard, damage tables, and kill feed are
   **fold** incrementally-materialized views over a stream of combat facts —
   repaired, never recomputed.
@@ -48,7 +49,7 @@ node tools/bot.mjs bruiser mg
 ## Controls
 
 WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapons · shift boost-dash
-(intact bipeds only) · click canvas to lock pointer.
+(intact bipeds only) · Tab equipment/salvage menu · click canvas to lock pointer.
 
 ## The game
 
@@ -62,11 +63,25 @@ WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapon
   Shoot an arm off and the weapon goes with it. Core destruction is death —
   back to the garage, rebuild, redeploy. Endless deathmatch; join any time.
 
+## Salvage
+
+Destroyed vessels shed their parts: a severed arm drops its weapon, an
+armored vessel scatters its plates, and a killed mech's wreck sheds
+everything left. Parts lie in the arena for two minutes. Stand in the 3×3
+zone around one (a toast appears) and press **Tab** — the equipment menu
+shows your mech as a live 2D paperdoll diagram (paperdoll's own
+`deriveLayout`) beside the salvage in range. Equipping a weapon onto an
+empty or severed hardpoint *re-grows the arm* around the scavenged gun via
+a paperfold growth patch; plates bolt onto any vessel under the 4-plate
+cap. Salvage deliberately ignores the garage budget — winning fights lets
+your mech outgrow what money can buy. The in-range/claim rules are a
+paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
+
 ## Tests
 
 ```sh
-cd server && cargo test    # 26 tests: parts, sim, engine + fold views
-npm test                   # 20 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 34 tests: parts, sim, engine + fold views
+npm test                   # 28 tests: garage builds, profiles, patches, mesh
 ```
 
 ## Layout

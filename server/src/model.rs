@@ -18,7 +18,7 @@ pub const DASH_IMPULSE: f64 = 25.0;
 pub const DASH_COOLDOWN_MS: u64 = 2000;
 
 pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
-pub const PART_TTL_MS: u64 = 45_000;
+pub const PART_TTL_MS: u64 = 120_000;
 
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding
