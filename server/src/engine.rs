@@ -684,7 +684,7 @@ impl Engine {
             parts: self
                 .world
                 .dropped_parts()
-                .map(|p| DroppedPartView { id: p.id, kind: p.kind.as_str().to_string(), pos: p.pos })
+                .map(|p| DroppedPartView { id: p.id, kind: p.kind.as_str().to_string(), pos: p.pos, ammo: p.ammo })
                 .collect(),
         }
     }

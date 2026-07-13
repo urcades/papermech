@@ -269,6 +269,8 @@ pub struct DroppedPartView {
     pub id: u64,
     pub kind: String,
     pub pos: Vec3,
+    /// Remaining rounds riding a dropped ballistic weapon, if any.
+    pub ammo: Option<i64>,
 }
 
 /// One hitscan shot this tick, for client tracer rendering only.
