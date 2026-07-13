@@ -33,6 +33,9 @@ export type MechView = {
   shielded: boolean;
   charge: number;
   jet_locked: boolean;
+  /** Overshield pool; both 0 when the mech has no live shield generator. */
+  overshield: number;
+  overshield_max: number;
 };
 
 export type Snapshot = {

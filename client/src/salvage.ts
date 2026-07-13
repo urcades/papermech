@@ -64,6 +64,7 @@ export function legalTargets(kind: string, body: Body): string[] {
       .filter(([name, v]) => {
         if (name === "hips" || name === "rear") return false;
         if (name === "head" || name === "pack") return false; // precision targets stay soft
+        if (name === "shield-gen" || name === "fuel-tank") return false; // subsystems stay soft too
         const plates = (v.contains ?? []).filter((e) => e.kind === "armor").length;
         return plates < ARMOR_MAX_PER_VESSEL;
       })

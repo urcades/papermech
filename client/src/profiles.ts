@@ -36,6 +36,22 @@ export const PROFILES: PapermoldDocument = {
     "mobile-tracked": { atLeast: { n: 1, of: CHASSIS_LEGS.tracked.map(legCheck) } },
     sensing: { vessels: { head: { exists: true } } },
     "flight-capable": { vessels: { pack: { exists: true } } },
+    // RECURSIVE CONFORMANCE (papermold ConformsToDemand): the core must
+    // contain a crew element whose EMBEDDED BODY conforms, in its own
+    // right, to the "viable-pilot" profile below. Structure judging
+    // structure, all the way down.
+    crewed: {
+      vessels: {
+        core: { conformsTo: { token: { kind: "crew" }, profile: "viable-pilot" } },
+      },
+    },
+    // judged against the pilot's embedded body, not the mech's
+    "viable-pilot": {
+      vessels: {
+        pilot: { exists: true },
+        "life-support": { exists: true },
+      },
+    },
     armed: {
       atLeast: {
         n: 1,
@@ -70,6 +86,11 @@ export function isSensing(body: Body): boolean {
 
 export function isFlightCapable(body: Body): boolean {
   return conforms(body, PROFILES, "flight-capable");
+}
+
+/** Recursive: true only when the core's crew element embeds a viable pilot body. */
+export function isCrewed(body: Body): boolean {
+  return conforms(body, PROFILES, "crewed");
 }
 
 /** Human-readable reasons a body fails a profile (for garage/HUD). */

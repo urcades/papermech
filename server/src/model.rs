@@ -53,6 +53,23 @@ pub const AEGIS_COST: f64 = 40.0;
 pub const AEGIS_MS: u64 = 2500;
 pub const AMMO_CRATE_REFILL: f64 = 0.4; // fraction of max restored
 
+// Body-depth subsystems: optional pack-mounted vessels.
+// Shield generator: a Halo-style overshield pool that absorbs all incoming
+// damage before hull, regenerating only after a quiet window.
+pub const SHIELD_GEN_HP: i64 = 80;
+pub const SHIELD_GEN_COST: i64 = 250;
+pub const OVERSHIELD_MAX: f64 = 100.0;
+pub const OVERSHIELD_REGEN: f64 = 20.0; // per second
+pub const OVERSHIELD_DELAY_MS: u64 = 4000; // no-damage window before regen
+// Fuel tank: cheaper flight while alive, a liability once holed.
+pub const FUEL_TANK_HP: i64 = 120;
+pub const FUEL_TANK_COST: i64 = 150;
+pub const FUEL_JET_FACTOR: f64 = 0.6; // jet drain multiplier while tank alive
+pub const FUEL_LEAK_HP: i64 = 60; // below this the tank leaks
+pub const FUEL_LEAK_DRAIN: f64 = 4.0; // battery per second while leaking
+pub const FUEL_IGNITE_CORE: i64 = 60; // detonation bonus damage to core
+pub const FUEL_IGNITE_PACK: i64 = 30; // detonation bonus damage to pack
+
 // Destructible terrain: lower/mid buildings and catwalks voxelize at ~2u
 // resolution; each voxel is a 60 HP obstacle cell. Structures whose
 // half-height exceeds DESTRUCTIBLE_MAX_HY stay static AABBs (perf +
@@ -193,6 +210,10 @@ pub struct MechView {
     pub shielded: bool,
     pub charge: f64, // 0..1 while a laser is charging (for beam visuals)
     pub jet_locked: bool,
+    /// Overshield pool (0 when no live shield generator). Additive field:
+    /// old clients simply ignore it.
+    pub overshield: f64,
+    pub overshield_max: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]

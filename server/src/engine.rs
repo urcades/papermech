@@ -401,6 +401,8 @@ impl Engine {
                     charge: (m.charge_ms[0].max(m.charge_ms[1]) / crate::model::LASER_CHARGE_MAX_MS)
                         .clamp(0.0, 1.0),
                     jet_locked: m.jet_locked,
+                    overshield: m.overshield,
+                    overshield_max: m.overshield_max(),
                 })
                 .collect(),
             projectiles: self

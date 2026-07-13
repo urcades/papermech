@@ -13,6 +13,8 @@ import { PAPERFOLD_PROTOCOL, applyPatch, composePatches } from "paperfold";
 export type LastLife = {
   initial: Body;
   history: PaperfoldDocument[];
+  /** true when the killing blow was >= 80 in one hit: the pilot died too. */
+  pilotLost?: boolean;
 };
 
 /** Fold a life's patch list into one net patch document. */

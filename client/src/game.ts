@@ -62,6 +62,7 @@ class RemoteMech {
   group: THREE.Group;
   private vesselKey = "";
   private bubble: THREE.Mesh | null = null;
+  private osBubble: THREE.Mesh | null = null;
 
   constructor(private scene: THREE.Scene, private tint: number) {
     this.group = new THREE.Group();
@@ -82,6 +83,25 @@ class RemoteMech {
     }
   }
 
+  /**
+   * Overshield shimmer: same bubble mesh idea as aegis but deliberately
+   * distinct — paler blue-white, fainter, slightly tighter. Shown while the
+   * pool is healthy (> 30%).
+   */
+  setOvershield(on: boolean): void {
+    if (on && !this.osBubble) {
+      this.osBubble = new THREE.Mesh(
+        new THREE.SphereGeometry(3.1, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xcfe9ff, transparent: true, opacity: 0.1, wireframe: true }),
+      );
+      this.osBubble.position.y = 2.4;
+      this.group.add(this.osBubble);
+    } else if (!on && this.osBubble) {
+      this.group.remove(this.osBubble);
+      this.osBubble = null;
+    }
+  }
+
   /** Rebuild geometry only when the vessel set changes (i.e. a part fell off). */
   sync(view: MechView): void {
     const key = `${view.chassis}:${Object.keys(view.parts).sort().join(",")}:${view.alive}`;
@@ -91,6 +111,9 @@ class RemoteMech {
       const pseudoBody = pseudoBodyFrom(view);
       this.group = compileMesh(pseudoBody, view.chassis as ChassisKind, view.alive ? this.tint : 0x333333);
       this.scene.add(this.group);
+      // bubbles lived on the old group; let set*() re-attach them
+      this.bubble = null;
+      this.osBubble = null;
     }
   }
 
@@ -278,7 +301,13 @@ export class Game {
     this.renderer.domElement.requestPointerLock();
   }
 
+  /** Last single-hit damage per victim — decides the pilot's fate on a kill. */
+  private lastDamage = new Map<string, number>();
+
   private onFact(fact: Fact): void {
+    if ("damage" in fact) {
+      this.lastDamage.set(fact.damage.victim, fact.damage.amount);
+    }
     // terrain facts touch the arena, not any mech mirror
     if ("terrain_destroyed" in fact) {
       this.removeTerrainVoxel(fact.terrain_destroyed.structure, fact.terrain_destroyed.voxel, true);
@@ -308,9 +337,12 @@ export class Game {
         // snapshot the life for the death report BEFORE respawn resets the
         // mirror: initial body + the full patch history (kill included)
         if (this.myBody) {
+          // pilot fate: a final blow of >= 80 in one hit kills the pilot
+          // with the mech; anything softer leaves time to eject
           this.garage.setLastLife({
             initial: structuredClone(this.myBody) as Body,
             history: [...this.mirror.history],
+            pilotLost: (this.lastDamage.get(this.playerId) ?? 0) >= 80,
           });
         }
         this.inventory.hide();
@@ -319,7 +351,11 @@ export class Game {
       }
     }
     if ("kill" in fact) this.explodeAt(fact.kill.victim, 3);
-    if ("part_destroyed" in fact) this.explodeAt(fact.part_destroyed.victim, 1.2, fact.part_destroyed.vessel);
+    if ("part_destroyed" in fact) {
+      // a fuel tank doesn't just fall off — it detonates
+      const big = fact.part_destroyed.vessel === "fuel-tank";
+      this.explodeAt(fact.part_destroyed.victim, big ? 3 : 1.2, fact.part_destroyed.vessel);
+    }
     if ("kill" in fact) this.flashFeed(`${fact.kill.killer} destroyed ${fact.kill.victim}`);
     if ("part_destroyed" in fact)
       this.flashFeed(`${fact.part_destroyed.by} blew ${fact.part_destroyed.victim}'s ${fact.part_destroyed.vessel} off`);
@@ -686,6 +722,7 @@ export class Game {
   /** Base HP per vessel name — VFX thresholds only, armor ignored. */
   private static BASE_HP: Record<string, number> = {
     core: 300, "arm-l": 100, "arm-r": 100, head: 80, pack: 100, treads: 400,
+    "shield-gen": 80, "fuel-tank": 120,
     "leg-l": 150, "leg-r": 150, "leg-fl": 100, "leg-fr": 100, "leg-bl": 100, "leg-br": 100,
   };
 
@@ -700,6 +737,11 @@ export class Game {
       for (const [vessel, hp] of Object.entries(m.parts)) {
         const base = Game.BASE_HP[vessel];
         if (!base) continue;
+        // a holed fuel tank (below half) drips fuel continuously
+        if (vessel === "fuel-tank" && hp < 60) {
+          const fb = vesselBox(vessel, m.chassis as ChassisKind);
+          this.fx.drip(new THREE.Vector3(m.pos.x + fb.x, m.pos.y + fb.y - 0.2, m.pos.z + fb.z));
+        }
         const frac = hp / base;
         if (frac >= 0.45) continue;
         const b = vesselBox(vessel, m.chassis as ChassisKind);
@@ -839,6 +881,7 @@ export class Game {
       r.group.position.set(m.pos.x, m.pos.y, m.pos.z);
       r.group.rotation.y = m.yaw;
       r.setShield(m.shielded);
+      r.setOvershield((m.overshield_max ?? 0) > 0 && m.overshield > 0.3 * m.overshield_max);
     }
     for (const [id, r] of [...this.remotes]) {
       if (!seen.has(id)) {
@@ -875,7 +918,14 @@ export class Game {
       })
       .join("");
     const epct = me.energy_max > 0 ? (me.energy / me.energy_max) * 100 : 0;
+    const ospct = (me.overshield_max ?? 0) > 0 ? (me.overshield / me.overshield_max) * 100 : 0;
+    const osBar =
+      (me.overshield_max ?? 0) > 0
+        ? `<div class="meter"><span>OS</span><div class="bar"><div class="fill os" style="width:${ospct.toFixed(0)}%;background:#bfe4ff;box-shadow:0 0 6px #8fc9ff"></div></div>
+        <small>${Math.round(me.overshield)}/${Math.round(me.overshield_max)}</small></div>`
+        : "";
     const meters = `
+      ${osBar}
       <div class="meter"><span>EN</span><div class="bar"><div class="fill en ${me.jet_locked ? "locked" : ""}" style="width:${epct.toFixed(0)}%"></div></div>
         <small>${Math.round(me.energy)}/${Math.round(me.energy_max)}</small></div>
       ${me.charge > 0 ? `<div class="meter"><span>CHG</span><div class="bar"><div class="fill chg" style="width:${(me.charge * 100).toFixed(0)}%"></div></div></div>` : ""}

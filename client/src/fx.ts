@@ -132,6 +132,15 @@ export class Fx {
     }
   }
 
+  /** Fuel dripping from a holed tank: small dark-green boxes falling out. */
+  drip(at: THREE.Vector3): void {
+    this.spawnBox(at, 0.09 + Math.random() * 0.05, 0x2a4a2a, 900 + Math.random() * 400, {
+      vel: new THREE.Vector3((Math.random() - 0.5) * 0.6, -0.4, (Math.random() - 0.5) * 0.6),
+      grav: 10,
+      spin: new THREE.Vector3(2, 3, 2),
+    });
+  }
+
   /** A spent casing kicked out of a muzzle; bounces on nobody, just falls. */
   casing(muzzle: THREE.Vector3): void {
     const mat = new THREE.MeshLambertMaterial({ color: 0xccaa44, flatShading: true, transparent: true, opacity: 1 });

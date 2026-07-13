@@ -6,7 +6,9 @@ import type { Body } from "paperdoll";
 import {
   ARMOR_MAX_PER_VESSEL,
   CHASSIS_COST,
+  FUEL_TANK_COST,
   POWER_MODULE_COST,
+  SHIELD_GEN_COST,
   POWER_MODULE_MAX,
   WEAPON_BLURB,
   WEAPON_COST,
@@ -94,6 +96,7 @@ export class Garage {
     if (!this.lastLife) return "";
     try {
       const lines = lifeReport(this.lastLife.initial, this.lastLife.history);
+      lines.push(this.lastLife.pilotLost ? "pilot lost" : "pilot ejected");
       const states = lifeStates(this.lastLife.initial, this.lastLife.history);
       const last = states.length - 1;
       return `
@@ -159,6 +162,13 @@ export class Garage {
         <h2>power modules (+50 max energy, −0.5 speed, ${POWER_MODULE_COST}pt, max ${POWER_MODULE_MAX})</h2>
         <div class="armor-row"><span>core</span>
           <button data-module="-1">−</button><b>${this.cfg.modules ?? 0}</b><button data-module="+1">+</button></div>
+        <h2>subsystems (pack-mounted, max 1 each)</h2>
+        <div class="row">
+          <button data-part="shield" class="${this.cfg.shieldGen ? "sel" : ""}">
+            shield generator ${SHIELD_GEN_COST}pt <small>100 overshield · regens after 4s quiet</small></button>
+          <button data-part="fuel" class="${this.cfg.fuelTank ? "sel" : ""}">
+            fuel tank ${FUEL_TANK_COST}pt <small>jets ×0.6 drain · leaks + detonates when holed</small></button>
+        </div>
         <p class="budget ${okBudget ? "" : "over"}">${cost} / ${BUDGET} pts</p>
         <button id="deploy" ${okBudget && okProfile ? "" : "disabled"}>DEPLOY</button>
         <div id="career" class="career"></div>
@@ -184,6 +194,13 @@ export class Garage {
         const [v, d] = b.dataset.armor!.split(":");
         const next = (this.cfg.armor[v] ?? 0) + Number(d);
         this.cfg.armor[v] = Math.max(0, Math.min(ARMOR_MAX_PER_VESSEL, next));
+        this.render();
+      };
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-part]").forEach((b) => {
+      b.onclick = () => {
+        if (b.dataset.part === "shield") this.cfg.shieldGen = !this.cfg.shieldGen;
+        if (b.dataset.part === "fuel") this.cfg.fuelTank = !this.cfg.fuelTank;
         this.render();
       };
     });
