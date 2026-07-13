@@ -62,6 +62,14 @@ Because the fact log is durable, it doubles as the match's demo file:
 
 The garage overlay also shows a top-5 all-time CAREER table from `/career`.
 
+**Name hygiene & residual risk:** join names are sanitized server-side
+(trimmed, whitespace collapsed, control characters stripped, capped at 24
+chars; empty becomes "pilot"), and a name already in use by another live
+connection this session gets a "-2"/"-3" suffix. This only prevents
+*accidental* same-session collisions — there is no authentication, so
+anyone can still claim a name used in a *previous* session and inherit
+(or poison) that pilot's all-time career. Full identity is out of scope.
+
 Up to 4 pilots; open more browser windows to join. A scripted bot pilot for
 playtesting:
 
@@ -73,16 +81,20 @@ node tools/bot.mjs bruiser mg
 ## Controls
 
 WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapons · shift boost-dash
-(intact bipeds only) · Tab equipment/salvage menu · click canvas to lock pointer.
+(intact bipeds dash hard, intact quads dash softer) · **double-tap W/A/S/D
+hyper-burst** (any chassis; 25 energy, 0.9s cooldown) · Tab equipment/salvage
+menu · click canvas to lock pointer.
 
 ## The game
 
-- **Budget:** 1000 pts per build. Chassis (biped 300 / quad 400 / tracked 350),
-  weapons (mg 150 / cannon 250 / rocket 300, max 2), armor plates (50 pts,
+- **Budget:** 1000 pts per build. Chassis (biped 300 / quad 350 / tracked 350),
+  weapons (see table below, max 2), armor plates (50 pts,
   +50 HP on the vessel that carries them, max 4 per vessel).
-- **Chassis matter structurally:** bipeds are fast and can dash until they lose
-  a leg; quads degrade gracefully leg by leg; tracked mechs run at full speed
-  until the treads pop, then sit there.
+- **Chassis matter structurally:** bipeds are fast and can dash (impulse 30)
+  until they lose a leg; quads degrade gracefully leg by leg and keep a softer
+  dash (impulse 22) while all four legs stand; tracked mechs run at full speed
+  until the treads pop, then crawl at 1.0 u/s (slower than a legless biped's
+  1.5 — but never a total brick).
 - **Damage is at part level.** Shoot the legs off a biped and it crawls.
   Shoot an arm off and the weapon goes with it. Core destruction is death —
   back to the garage, rebuild, redeploy. Endless deathmatch; join any time.
@@ -99,13 +111,29 @@ impact-scaled damage. Everything — jets, blade swings, laser charging, the aeg
 bubble — drains **one shared battery** that regenerates constantly
 (AC6-stamina style; boosting while charging a laser drains it doubly fast).
 Garage **power modules** add +50 max energy each but cost 100 pts and
-0.5 u/s of top speed. Airborne mechs clear low cover and can land on
-obstacle tops.
+0.5 u/s of top speed. Salvaged **battery packs** carry the same -0.5 u/s
+weight penalty when installed — they're the same heavy hardware, so free
+mid-match batteries no longer strictly dominate the garage module.
+Airborne mechs clear low cover and can land on obstacle tops.
+
+### Hyper-burst
+
+Double-tap any movement key (two keydowns of the same W/A/S/D within
+250 ms; key auto-repeat doesn't count) for a violent horizontal burst:
+a 4.2x-top-speed impulse in your current movement direction (facing if
+you're standing still), decaying over ~0.3-0.4 s. Any chassis, works
+airborne (horizontal only), costs 25 energy from the shared battery,
+0.9 s cooldown. The double-tap edge is latched server-side (like jump)
+so a single 60 Hz input packet can't lose it between 20 Hz sim ticks,
+and the burst uses the normal movement integration — walls stop it.
 
 ## Dismemberment targets
 
 Every frame carries two soft precision targets beyond arms and legs, both
-severable paperdoll vessels with real consequences:
+severable paperdoll vessels with real consequences. The server **requires**
+both vessels at deploy time (`derive_spec` rejects bodies missing a head or
+pack), so a hand-rolled client can't dodge blinding or grounding by simply
+omitting them:
 
 - **head** (80 HP): shoot it off and the victim's fire develops a
   deterministic aim sway — "SENSORS OFFLINE" on their HUD.
@@ -114,19 +142,25 @@ severable paperdoll vessels with real consequences:
 
 ## Weapons
 
-| | class | behavior |
-|---|---|---|
-| mg | ballistic | hitscan, steady |
-| smg | ballistic | hitscan, very fast, tiny damage |
-| burst | ballistic | 3 physical slugs per trigger pull |
-| cannon | ballistic | hitscan, heavy, slow |
-| rocket | ballistic | slow projectile, splash |
-| blade | energy | melee arc in front, big damage |
-| laser | energy | hold to charge (drains battery), release to fire; damage scales |
-| aegis | energy | 2.5 s personal bubble that nullifies all damage |
+| | cost | class | behavior |
+|---|---|---|---|
+| mg | 150 | ballistic | hitscan, steady |
+| smg | 150 | ballistic | hitscan, very fast, tiny damage |
+| burst | 200 | ballistic | 3 physical slugs per pull, 14 dmg each, wide spread — shotgun brawler (90 rounds) |
+| cannon | 250 | ballistic | hitscan, heavy, slow |
+| rocket | 300 | ballistic | slow projectile, splash |
+| blade | 250 | energy | melee arc in front, big damage (25 energy per swing) |
+| laser | 350 | energy | hold to charge (drains battery), release to fire; damage scales |
+| aegis | 300 | energy | 2.5 s personal bubble that nullifies all damage |
 
 Ballistic weapons carry finite magazines (dry guns click). Energy weapons
 never run dry but compete with your jets for battery.
+
+Balance notes (v1.1): blade was a 100-DPS outlier at 200 pts, so it now
+costs 250 pts and 25 energy per swing (damage untouched — it's melee);
+burst was strictly dominated by the mg, so its slugs hit for 14
+(42/volley, 84 DPS burst potential up close) with a wider 0.05-rad spread
+and a smaller 90-round magazine; quad dropped to 350 and gained its dash.
 
 ## Salvage
 
@@ -135,7 +169,8 @@ whatever ammo was left in it — looting a dry gun is a real risk) plus an
 ammo crate or battery pack matching its class; an armored vessel scatters
 its plates; a killed mech's wreck sheds everything left. Ammo crates are
 instant-use (refill 40% of both magazines); battery packs mount as
-structural core modules (+50 max energy, refill). Parts lie in the arena for two minutes. Stand in the 3×3
+structural core modules (+50 max energy, refill, and -0.5 u/s top speed —
+the same weight penalty as a garage power module). Parts lie in the arena for two minutes. Stand in the 3×3
 zone around one (a toast appears) and press **Tab** — the equipment menu
 shows your mech as a live 2D paperdoll diagram (paperdoll's own
 `deriveLayout`) beside the salvage in range. Equipping a weapon onto an
@@ -186,12 +221,8 @@ captioned from its patch. Change itself, shown to the player as data.
 ## Tests
 
 ```sh
-cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
-npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
-cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
-npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
-cd server && cargo test    # 60 tests: parts, sim, engine + fold views, sensor
-npm test                   # 34 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 81 tests: parts, sim (incl. hyper-burst), engine + fold views, terrain, sensor
+npm test                   # 55 tests: garage builds, profiles, patches, mesh, terrain, chronicle
 ```
 
 ## Layout

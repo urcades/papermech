@@ -36,7 +36,7 @@ describe("protocol", () => {
     const body = buildMech(cfg("biped"));
     expect(JSON.parse(encodeJoin("ed", body))).toMatchObject({ type: "join", name: "ed" });
     const input = JSON.parse(
-      encodeInput(7, { throttle: 1, strafe: 0, turn: -0.02, pitch: 0.01, dash: false, jump: false, jet: false, fire: [true, false] }),
+      encodeInput(7, { throttle: 1, strafe: 0, turn: -0.02, pitch: 0.01, dash: false, jump: false, jet: false, burst: false, fire: [true, false] }),
     );
     expect(input).toMatchObject({ type: "input", seq: 7, throttle: 1, fire: [true, false] });
     expect(JSON.parse(encodeRespawn(body)).type).toBe("respawn");
@@ -56,8 +56,11 @@ describe("mech garage builds", () => {
   test("cost matches the parts table", () => {
     expect(buildCost(cfg("biped", "mg", "cannon"))).toBe(300 + 150 + 250);
     expect(buildCost({ chassis: "quad", weapons: ["rocket", null], armor: { core: 2, "leg-fl": 1 } , modules: 0 })).toBe(
-      400 + 300 + 3 * 50,
+      350 + 300 + 3 * 50,
     );
+    // rebalance pins: blade up to 250 (energy melee outlier), quad down to 350
+    expect(buildCost(cfg("biped", "blade", null))).toBe(300 + 250);
+    expect(buildCost(cfg("quad", "burst", null))).toBe(350 + 200);
   });
 
   test.each(chassis)("%s build is deployable, alive, mobile, armed", (c) => {

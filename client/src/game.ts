@@ -144,6 +144,9 @@ export class Game {
   private activeSlot: 0 | 1 = 0;
   private myWeapons: [string | null, string | null] = [null, null];
   private dash = false;
+  /** hyper-burst edge, queued by a WASD double-tap until the next input packet */
+  private burstQueued = false;
+  private lastMoveTap = new Map<string, number>();
 
   private hud: HTMLElement;
   private feed: HTMLElement;
@@ -265,6 +268,7 @@ export class Game {
     this.mouseFire = false;
     this.fire = [false, false];
     this.dash = false;
+    this.burstQueued = false;
     this.keys.clear();
     this.garage.hide();
     this.renderer.domElement.requestPointerLock();
@@ -371,6 +375,13 @@ export class Game {
         return;
       }
       this.keys.add(e.code);
+      // double-tap a movement key (two real keydowns within 250ms; auto-repeat
+      // doesn't count) -> hyper-burst edge, latched server-side like jump
+      if (!e.repeat && (e.code === "KeyW" || e.code === "KeyA" || e.code === "KeyS" || e.code === "KeyD")) {
+        const now = performance.now();
+        if (now - (this.lastMoveTap.get(e.code) ?? -Infinity) < 250) this.burstQueued = true;
+        this.lastMoveTap.set(e.code, now);
+      }
       if (e.code === "ShiftLeft") this.dash = true;
       if (e.code === "Digit1" && this.myWeapons[0]) this.activeSlot = 0;
       if (e.code === "Digit2" && this.myWeapons[1]) this.activeSlot = 1;
@@ -414,10 +425,12 @@ export class Game {
       dash: this.dash,
       jump: this.jumpQueued,
       jet: this.jetHeld,
+      burst: this.burstQueued,
       fire: [this.activeSlot === 0 && this.mouseFire, this.activeSlot === 1 && this.mouseFire],
     };
     this.dash = false;
     this.jumpQueued = false;
+    this.burstQueued = false;
     this.net.sendInput(input);
   }
 
@@ -809,6 +822,14 @@ export class Game {
         this.camera.rotation.order = "YXZ";
         this.camera.rotation.y = this.yaw + Math.PI; // three.js -z forward vs our +z
         this.camera.rotation.x = this.pitch;
+        // speed-scaled FOV kick: hyper-bursts (and hard dashes) stretch the
+        // view briefly, easing back to the 75deg base as speed bleeds off
+        const hspeed = Math.hypot(m.vel.x, m.vel.z);
+        const targetFov = 75 + Math.min(18, Math.max(0, (hspeed - 16) * 0.6));
+        if (Math.abs(this.camera.fov - targetFov) > 0.01) {
+          this.camera.fov += (targetFov - this.camera.fov) * 0.15;
+          this.camera.updateProjectionMatrix();
+        }
         this.renderHud(m);
         continue;
       }

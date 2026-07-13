@@ -9,12 +9,12 @@ import { PAPER_DOLL_PROTOCOL, parseDocument } from "paperdoll";
 export type ChassisKind = "biped" | "quad" | "tracked";
 export type WeaponKind = "mg" | "cannon" | "rocket" | "blade" | "burst" | "laser" | "smg" | "aegis";
 
-export const CHASSIS_COST: Record<ChassisKind, number> = { biped: 300, quad: 400, tracked: 350 };
+export const CHASSIS_COST: Record<ChassisKind, number> = { biped: 300, quad: 350, tracked: 350 };
 export const WEAPON_COST: Record<WeaponKind, number> = {
   mg: 150,
   smg: 150,
-  blade: 200,
   burst: 200,
+  blade: 250,
   cannon: 250,
   rocket: 300,
   aegis: 300,
@@ -24,7 +24,7 @@ export const WEAPON_BLURB: Record<WeaponKind, string> = {
   mg: "hitscan, steady",
   smg: "hitscan, hosepipe",
   blade: "melee arc, energy",
-  burst: "3-slug volley",
+  burst: "3-slug shotgun volley",
   cannon: "hitscan, heavy",
   rocket: "splash projectile",
   aegis: "2.5s damage bubble",

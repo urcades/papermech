@@ -74,6 +74,8 @@ export type InputState = {
   dash: boolean;
   jump: boolean;
   jet: boolean;
+  /** hyper-burst edge: double-tap of a movement key (latched server-side) */
+  burst: boolean;
   fire: [boolean, boolean];
 };
 

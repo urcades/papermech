@@ -25,7 +25,7 @@ impl Chassis {
     pub fn cost(&self) -> i64 {
         match self {
             Chassis::Biped => 300,
-            Chassis::Quad => 400,
+            Chassis::Quad => 350,
             Chassis::Tracked => 350,
         }
     }
@@ -71,13 +71,27 @@ impl Chassis {
                 if legs == 0 { 1.5 } else { 10.0 * legs as f64 / 4.0 }
             }
             Chassis::Tracked => {
-                if legs == 0 { 0.0 } else { 7.0 }
+                // destroyed treads crawl instead of bricking the mech
+                if legs == 0 { 1.0 } else { 7.0 }
             }
         }
     }
 
     pub fn dash_allowed(&self, alive: &BTreeSet<String>) -> bool {
-        matches!(self, Chassis::Biped) && self.legs_alive(alive) == 2
+        match self {
+            Chassis::Biped => self.legs_alive(alive) == 2,
+            Chassis::Quad => self.legs_alive(alive) == 4,
+            Chassis::Tracked => false,
+        }
+    }
+
+    /// Shift-dash impulse: bipeds dash hard, quads dash softer, treads don't.
+    pub fn dash_impulse(&self) -> f64 {
+        match self {
+            Chassis::Biped => crate::model::DASH_IMPULSE,
+            Chassis::Quad => 22.0,
+            Chassis::Tracked => 0.0,
+        }
     }
 }
 
@@ -148,7 +162,7 @@ impl WeaponKind {
             WeaponKind::Mg => 150,
             WeaponKind::Cannon => 250,
             WeaponKind::Rocket => 300,
-            WeaponKind::Blade => 200,
+            WeaponKind::Blade => 250,
             WeaponKind::Burst => 200,
             WeaponKind::Laser => 350,
             WeaponKind::Smg => 150,
@@ -168,7 +182,7 @@ impl WeaponKind {
         match self {
             WeaponKind::Mg => Some(300),
             WeaponKind::Smg => Some(400),
-            WeaponKind::Burst => Some(120),
+            WeaponKind::Burst => Some(90),
             WeaponKind::Cannon => Some(30),
             WeaponKind::Rocket => Some(12),
             _ => None,
@@ -185,9 +199,10 @@ impl WeaponKind {
                 projectile: Some(ProjectileStats { speed: 30.0, splash_radius: 6.0, splash_damage: 25 }),
             },
             WeaponKind::Blade => WeaponStats { damage: 80, refire_ms: 800, projectile: None },
-            // burst: 3 slugs per trigger pull, each a real projectile
+            // burst: 3 slugs per trigger pull, each a real projectile —
+            // shotgun-flavored brawler (42/volley up close, wide spread)
             WeaponKind::Burst => WeaponStats {
-                damage: 6,
+                damage: 14,
                 refire_ms: 500,
                 projectile: Some(ProjectileStats { speed: 60.0, splash_radius: 0.0, splash_damage: 0 }),
             },
@@ -237,6 +252,15 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
     } else {
         return Err("body has no locomotion vessels".to_string());
     };
+
+    // every deployable frame must carry its soft precision targets — a body
+    // that omits them would dodge blinding (head) and grounding (pack)
+    if !has("head") {
+        return Err("body has no head vessel (sensor head is mandatory)".to_string());
+    }
+    if !has("pack") {
+        return Err("body has no pack vessel (thruster pack is mandatory)".to_string());
+    }
 
     let mut vessel_hp: BTreeMap<String, i64> = BTreeMap::new();
     let mut weapons: [Option<WeaponKind>; 2] = [None, None];
@@ -353,6 +377,9 @@ pub mod tests {
             }));
         }
         vessels.insert("core".to_string(), json!({"ports": core_ports, "contains": armor_of("core")}));
+        // head + pack are mandatory (derive_spec rejects bodies without them)
+        vessels.entry("head".to_string()).or_insert(json!({}));
+        vessels.entry("pack".to_string()).or_insert(json!({}));
         json!({"root": "core", "vessels": vessels})
     }
 
@@ -372,9 +399,9 @@ pub mod tests {
     fn quad_and_tracked_specs() {
         let q = derive_spec(&body("quad", &["rocket"], &[])).unwrap();
         assert_eq!(q.chassis, Chassis::Quad);
-        assert_eq!(q.cost, 400 + 300);
+        assert_eq!(q.cost, 350 + 300);
         assert_eq!(q.vessel_hp["leg-fl"], 100);
-        assert_eq!(q.vessel_hp.len(), 6); // core + 4 legs + arm-l
+        assert_eq!(q.vessel_hp.len(), 8); // core + 4 legs + arm-l + head + pack
 
         let t = derive_spec(&body("tracked", &[], &[])).unwrap();
         assert_eq!(t.chassis, Chassis::Tracked);
@@ -391,10 +418,10 @@ pub mod tests {
 
     #[test]
     fn rejects_bad_builds() {
-        // over budget: quad + 2 rockets + 1 armor = 400+600+50 = 1050
-        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[("core", 1)])).is_err());
-        // exactly at budget is fine: quad + 2 rockets = 1000
-        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[])).is_ok());
+        // over budget: quad + 2 rockets + 2 armor = 350+600+100 = 1050
+        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[("core", 2)])).is_err());
+        // exactly at budget is fine: quad + 2 rockets + 1 armor = 1000
+        assert!(derive_spec(&body("quad", &["rocket", "rocket"], &[("core", 1)])).is_ok());
         // no locomotion
         assert!(derive_spec(&serde_json::json!({"root":"core","vessels":{"core":{}}})).is_err());
         // too much armor on one vessel
@@ -432,12 +459,21 @@ pub mod tests {
 
     #[test]
     fn head_and_pack_get_their_own_hp() {
-        let mut b = body("biped", &["mg"], &[]);
-        b["vessels"]["head"] = json!({});
-        b["vessels"]["pack"] = json!({});
-        let spec = derive_spec(&b).unwrap();
+        let spec = derive_spec(&body("biped", &["mg"], &[])).unwrap();
         assert_eq!(spec.vessel_hp["head"], 80);
         assert_eq!(spec.vessel_hp["pack"], 100);
+    }
+
+    #[test]
+    fn bodies_missing_head_or_pack_are_rejected() {
+        let mut no_head = body("biped", &["mg"], &[]);
+        no_head["vessels"].as_object_mut().unwrap().remove("head");
+        let err = derive_spec(&no_head).unwrap_err();
+        assert!(err.contains("head"), "{err}");
+        let mut no_pack = body("biped", &["mg"], &[]);
+        no_pack["vessels"].as_object_mut().unwrap().remove("pack");
+        let err = derive_spec(&no_pack).unwrap_err();
+        assert!(err.contains("pack"), "{err}");
     }
 
     #[test]
@@ -461,10 +497,22 @@ pub mod tests {
         assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])), 10.0);
         assert_eq!(Chassis::Quad.speed(&alive_all(&["leg-fl", "leg-fr"])), 5.0);
         assert_eq!(Chassis::Quad.speed(&alive_all(&[])), 1.5);
-        assert!(!Chassis::Quad.dash_allowed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])));
-        // tracked
+        assert!(Chassis::Quad.dash_allowed(&alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"])));
+        // tracked: destroyed treads crawl at 1.0 instead of freezing
         assert_eq!(Chassis::Tracked.speed(&alive_all(&["treads"])), 7.0);
-        assert_eq!(Chassis::Tracked.speed(&alive_all(&[])), 0.0);
+        assert_eq!(Chassis::Tracked.speed(&alive_all(&[])), 1.0);
+    }
+
+    #[test]
+    fn dash_per_chassis() {
+        let alive_all = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<std::collections::BTreeSet<_>>();
+        let quad_legs = alive_all(&["leg-fl", "leg-fr", "leg-bl", "leg-br"]);
+        assert!(Chassis::Quad.dash_allowed(&quad_legs), "intact quads can dash");
+        assert!(!Chassis::Quad.dash_allowed(&alive_all(&["leg-fl", "leg-fr", "leg-bl"])));
+        assert_eq!(Chassis::Quad.dash_impulse(), 22.0);
+        assert_eq!(Chassis::Biped.dash_impulse(), 30.0);
+        assert!(!Chassis::Tracked.dash_allowed(&alive_all(&["treads"])));
+        assert_eq!(Chassis::Tracked.dash_impulse(), 0.0);
     }
 
     #[test]
