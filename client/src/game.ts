@@ -4,6 +4,7 @@
 import * as THREE from "three";
 import type { Body } from "paperdoll";
 
+import { distanceGain, sfx } from "./audio";
 import { MechMirror } from "./damage";
 import { Fx } from "./fx";
 import { Garage } from "./garage";
@@ -62,6 +63,13 @@ class RemoteMech {
   group: THREE.Group;
   private vesselKey = "";
   private bubble: THREE.Mesh | null = null;
+  // combat tells — all overlays live on `group` and survive rebuilds
+  private chargeGlow: THREE.Mesh | null = null;
+  private chargeMat: THREE.MeshBasicMaterial | null = null;
+  private lockFlare: THREE.Mesh | null = null;
+  private lockMat: THREE.MeshBasicMaterial | null = null;
+  private plate: THREE.Sprite | null = null;
+  private plateName = "";
 
   constructor(private scene: THREE.Scene, private tint: number) {
     this.group = new THREE.Group();
@@ -91,12 +99,89 @@ class RemoteMech {
       const pseudoBody = pseudoBodyFrom(view);
       this.group = compileMesh(pseudoBody, view.chassis as ChassisKind, view.alive ? this.tint : 0x333333);
       this.scene.add(this.group);
+      // carry the overlays over onto the fresh group
+      for (const o of [this.bubble, this.chargeGlow, this.lockFlare, this.plate]) {
+        if (o) this.group.add(o);
+      }
+    }
+  }
+
+  /** Per-frame combat tells: charge glow, jet-lock flare, nameplate. */
+  tick(view: MechView, camDist: number, now: number): void {
+    const chassis = view.chassis as ChassisKind;
+    // laser charge: a glow on the laser arm, growing + reddening toward 1
+    if (view.charge > 0 && view.alive) {
+      if (!this.chargeGlow) {
+        this.chargeMat = new THREE.MeshBasicMaterial({ color: 0xffaa44, transparent: true, opacity: 0.85 });
+        this.chargeGlow = new THREE.Mesh(new THREE.SphereGeometry(0.3, 8, 6), this.chargeMat);
+        this.group.add(this.chargeGlow);
+      }
+      const arm = "arm-l" in view.parts ? "arm-l" : "arm-r" in view.parts ? "arm-r" : "core";
+      const b = vesselBox(arm, chassis);
+      this.chargeGlow.position.set(b.x, b.y, b.z + 1.0);
+      this.chargeGlow.scale.setScalar(0.6 + view.charge * 2.2);
+      this.chargeMat!.color.setRGB(1, 0.65 - 0.55 * view.charge, 0.25 - 0.2 * view.charge);
+      this.chargeMat!.opacity = 0.55 + 0.4 * view.charge;
+    } else if (this.chargeGlow) {
+      this.group.remove(this.chargeGlow);
+      this.chargeGlow = null;
+      this.chargeMat = null;
+    }
+    // jet burnout: red flicker over the thruster pack — a grounded target
+    if (view.jet_locked && view.alive) {
+      if (!this.lockFlare) {
+        this.lockMat = new THREE.MeshBasicMaterial({ color: 0xff3322, transparent: true, opacity: 0.6 });
+        this.lockFlare = new THREE.Mesh(new THREE.BoxGeometry(1.4, 1.1, 0.8), this.lockMat);
+        this.group.add(this.lockFlare);
+      }
+      const b = vesselBox("pack", chassis);
+      this.lockFlare.position.set(b.x, b.y, b.z);
+      this.lockMat!.opacity = 0.25 + 0.35 * Math.abs(Math.sin(now / 70));
+    } else if (this.lockFlare) {
+      this.group.remove(this.lockFlare);
+      this.lockFlare = null;
+      this.lockMat = null;
+    }
+    // nameplate: dim camera-facing text, hidden when far
+    if (view.name !== this.plateName) {
+      if (this.plate) this.group.remove(this.plate);
+      this.plate = makeNameplate(view.name);
+      this.plateName = view.name;
+      this.group.add(this.plate);
+    }
+    if (this.plate) {
+      this.plate.position.y = (CORE_HEIGHT[chassis] ?? 3) + 2.6;
+      this.plate.visible = view.alive && camDist < 60;
     }
   }
 
   dispose(): void {
     this.scene.remove(this.group);
   }
+}
+
+/** Small canvas-texture name sprite: monospace, dimmed, no border. */
+function makeNameplate(name: string): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 48;
+  const g = canvas.getContext("2d")!;
+  g.font = "24px 'Courier New', monospace";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillStyle = "rgba(0,0,0,0.45)";
+  const w = Math.min(250, g.measureText(name).width + 16);
+  g.fillRect(128 - w / 2, 6, w, 36);
+  g.fillStyle = "rgba(232,224,240,0.75)";
+  g.fillText(name, 128, 25);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.minFilter = THREE.NearestFilter;
+  tex.magFilter = THREE.NearestFilter;
+  const sprite = new THREE.Sprite(
+    new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.8, depthWrite: false }),
+  );
+  sprite.scale.set(4.2, 0.8, 1);
+  return sprite;
 }
 
 /** Remote mechs ship as vessel-HP maps; rebuild a render-only pseudo-body. */
@@ -178,6 +263,7 @@ export class Game {
     this.inventory.onEquip = (partId, target) => this.net.salvage(partId, target);
     this.inventory.onSensor = (query) => this.net.sensor(query);
     this.salvageToast = document.getElementById("salvagetoast")!;
+    this.buildSoundControl();
     this.bindInput();
     this.connect();
     (window as unknown as Record<string, unknown>).__mech = this; // debug/bot access
@@ -209,7 +295,17 @@ export class Game {
             const survived = (msg.projectiles ?? []).some(
               (p) => Math.hypot(p.pos.x - prev.x, p.pos.y - prev.y, p.pos.z - prev.z) < 4,
             );
-            if (!survived) this.fx.explosion(new THREE.Vector3(prev.x, prev.y, prev.z), 2);
+            if (!survived) {
+              this.fx.explosion(new THREE.Vector3(prev.x, prev.y, prev.z), 2);
+              sfx.explosion(prev, 2);
+            }
+          }
+          // a projectile with no predecessor nearby just left a launcher
+          for (const p of msg.projectiles ?? []) {
+            const isNew = !this.prevProjectiles.some(
+              (q) => Math.hypot(p.pos.x - q.x, p.pos.y - q.y, p.pos.z - q.z) < 4,
+            );
+            if (isNew) sfx.rocketLaunch(p.pos);
           }
           this.prevProjectiles = (msg.projectiles ?? []).map((p) => ({ ...p.pos }));
           const me = this.playerId ? msg.mechs.find((m) => m.id === this.playerId) : undefined;
@@ -228,6 +324,7 @@ export class Game {
               this.pitch = me.pitch;
               this.needYawSync = false;
             }
+            this.updateOwnSounds(me);
           }
           break;
         }
@@ -270,6 +367,29 @@ export class Game {
     this.renderer.domElement.requestPointerLock();
   }
 
+  private prevMyY = 0;
+  private prevMyVy = 0;
+  private prevShielded = new Map<string, boolean>();
+
+  /** Own-mech audio derived from the authoritative snapshot. */
+  private updateOwnSounds(me: MechView): void {
+    // laser-charge whine keyed to our own charge value
+    sfx.charge("self", me.alive ? me.charge : 0, 1);
+    // jet rumble while our thrusters can actually be lit
+    const airborne = me.pos.y > 0.15;
+    const jetting = me.alive && this.jetHeld && airborne && !me.jet_locked && me.energy > 1;
+    sfx.jets(jetting ? 0.5 + 0.5 * (me.energy / Math.max(1, me.energy_max)) : 0);
+    // landing thud scaled by the vertical speed we carried into the ground
+    if (this.prevMyY > 0.25 && me.pos.y <= 0.25 && this.prevMyVy < -4) {
+      sfx.land(-this.prevMyVy);
+    }
+    this.prevMyY = me.pos.y;
+    this.prevMyVy = me.vel.y;
+    // own aegis deploy (remote deploys are handled in renderWorld)
+    if (me.shielded && !this.prevShielded.get("self")) sfx.aegis();
+    this.prevShielded.set("self", me.shielded);
+  }
+
   private onFact(fact: Fact): void {
     // terrain facts touch the arena, not any mech mirror
     if ("terrain_destroyed" in fact) {
@@ -287,6 +407,7 @@ export class Game {
           this.activeSlot = slot as 0 | 1;
         }
         if (this.inventory.visible) this.refreshInventory();
+        sfx.pickup();
       }
       this.flashFeed(`${fact.salvaged.player} salvaged a ${fact.salvaged.kind}`);
       return;
@@ -332,10 +453,37 @@ export class Game {
     this.board.innerHTML = `<table><tr><th>pilot</th><th>K</th><th>D</th><th>dmg</th><th>parts lost</th></tr>${rows}</table>`;
   }
 
+  /** Tiny SND volume slider, bottom-right; persists via localStorage. */
+  private buildSoundControl(): void {
+    const box = document.createElement("div");
+    box.id = "snd";
+    const label = document.createElement("span");
+    label.textContent = "SND";
+    const slider = document.createElement("input");
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "100";
+    slider.value = String(Math.round(sfx.getVolume() * 100));
+    slider.oninput = () => {
+      sfx.unlock();
+      sfx.setVolume(Number(slider.value) / 100);
+    };
+    // keep WASD/space from leaking into the slider once focused
+    slider.onchange = () => slider.blur();
+    box.append(label, slider);
+    document.body.appendChild(box);
+  }
+
   private bindInput(): void {
     const canvas = this.renderer.domElement;
     canvas.addEventListener("click", () => {
+      sfx.unlock();
       if (this.playerId && !this.dead) canvas.requestPointerLock();
+    });
+    // any gesture unlocks audio; garage/inventory buttons tick quietly
+    document.addEventListener("click", (e) => {
+      sfx.unlock();
+      if ((e.target as HTMLElement | null)?.closest("button")) sfx.uiTick();
     });
     document.addEventListener("mousemove", (e) => {
       if (document.pointerLockElement !== canvas) return;
@@ -343,6 +491,7 @@ export class Game {
       this.pitch = Math.max(-1.3, Math.min(1.3, this.pitch - e.movementY * 0.0025));
     });
     document.addEventListener("keydown", (e) => {
+      sfx.unlock();
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
         const now = performance.now();
@@ -356,6 +505,7 @@ export class Game {
           this.jetHeld = true;
         } else {
           this.jumpQueued = true;
+          if (this.playerId && !this.dead) sfx.jump();
         }
         this.lastSpaceDown = now;
         return;
@@ -662,7 +812,11 @@ export class Game {
     const m = snap?.mechs.find((x) => x.id === mechId);
     if (!m) return;
     const off = vessel ? vesselBox(vessel, m.chassis as ChassisKind) : { x: 0, y: CORE_HEIGHT[m.chassis as ChassisKind] ?? 3, z: 0 };
-    this.fx.explosion(new THREE.Vector3(m.pos.x + off.x, m.pos.y + off.y, m.pos.z + off.z), size);
+    const at = { x: m.pos.x + off.x, y: m.pos.y + off.y, z: m.pos.z + off.z };
+    this.fx.explosion(new THREE.Vector3(at.x, at.y, at.z), size);
+    // kill-sized blasts (>= 3) get the long death boom on top
+    if (size >= 3) sfx.death(at);
+    else sfx.explosion(at, size);
   }
 
   /** Base HP per vessel name — VFX thresholds only, armor ignored. */
@@ -741,6 +895,12 @@ export class Game {
     const to = new THREE.Vector3(t.to.x, t.to.y, t.to.z);
     const len = from.distanceTo(to);
     if (len < 0.01) return;
+    // one sound per tracer, gain/pan by the muzzle point; if the muzzle is
+    // ours we know the exact weapon voice, remotely "shot" is generic
+    const ownMuzzle = from.distanceTo(this.camera.position) < 3;
+    if (t.kind === "laser") sfx.laserFire(t.from);
+    else if (t.kind === "blade") sfx.bladeSwing(t.from);
+    else sfx.shot(ownMuzzle ? this.myWeapons[this.activeSlot] : null, ownMuzzle ? undefined : t.from);
     const style =
       t.kind === "laser"
         ? { color: 0xff5566, w: 0.28, ttl: 220 }
@@ -799,6 +959,11 @@ export class Game {
 
   private renderWorld(snap: Snapshot): void {
     this.renderDroppedParts(snap);
+    sfx.setListener(
+      { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z },
+      this.yaw,
+    );
+    const now = performance.now();
     const seen = new Set<string>();
     for (const m of snap.mechs) {
       seen.add(m.id);
@@ -821,11 +986,24 @@ export class Game {
       r.group.position.set(m.pos.x, m.pos.y, m.pos.z);
       r.group.rotation.y = m.yaw;
       r.setShield(m.shielded);
+      const camDist = this.camera.position.distanceTo(r.group.position);
+      r.tick(m, camDist, now);
+      // the duel tell: their charge whine, distance-scaled
+      sfx.charge(m.id, m.alive ? m.charge : 0, distanceGain(camDist));
+      if (m.shielded && !this.prevShielded.get(m.id)) sfx.aegis(m.pos);
+      this.prevShielded.set(m.id, m.shielded);
+      // a burnt-out enemy trickles smoke off its pack
+      if (m.jet_locked && m.alive && Math.random() < 0.12) {
+        const b = vesselBox("pack", m.chassis as ChassisKind);
+        this.fx.smokePuff(new THREE.Vector3(m.pos.x + b.x, m.pos.y + b.y, m.pos.z + b.z), 0.25);
+      }
     }
     for (const [id, r] of [...this.remotes]) {
       if (!seen.has(id)) {
         r.dispose();
         this.remotes.delete(id);
+        sfx.charge(id, 0, 0);
+        this.prevShielded.delete(id);
       }
     }
     // projectiles: reuse a small mesh pool

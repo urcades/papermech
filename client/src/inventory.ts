@@ -117,7 +117,9 @@ export class Inventory {
             : targets
                 .map((t) => `<button data-equip="${p.id}@${t}">→ ${t}</button>`)
                 .join("");
-        return `<div class="inv-part"><b>${p.kind}</b>${buttons}</div>`;
+        // ammo only renders when the wire actually carries it (it may not)
+        const ammo = typeof p.ammo === "number" ? ` <small>(${p.ammo} rds)</small>` : "";
+        return `<div class="inv-part"><b>${p.kind}${ammo}</b>${buttons}</div>`;
       })
       .join("");
   }

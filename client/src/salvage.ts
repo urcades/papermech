@@ -12,7 +12,10 @@ import type { Snapshot, Vec3 } from "./protocol";
 
 export const SALVAGE_RANGE = 4.5; // Chebyshev; mirrors server model.rs
 
-export type NearbyPart = { id: number; kind: string; pos: Vec3 };
+// `ammo` is optional: the wire's dropped-part entries currently carry only
+// id/kind/pos — if the server ever adds remaining rounds, the salvage list
+// will surface them; until then nothing is shown (never invent data).
+export type NearbyPart = { id: number; kind: string; pos: Vec3; ammo?: number };
 
 function partBody(): Body {
   return { root: "shell", vessels: { shell: {} } };
