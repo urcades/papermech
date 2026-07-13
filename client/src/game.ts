@@ -18,7 +18,6 @@ import { CASCADE_FEED_MIN, TerrainMirror, cellSize, groupTerrainFacts, isDestruc
 import type { Fact, GameStateView, InputState, MechView, PilotView, Snapshot, TerrainStructView } from "./protocol";
 
 import { DEPOTS, DEPOT_RADIUS } from "./protocol";
-import type { Fact, GameStateView, InputState, MechView, Snapshot, TerrainStructView } from "./protocol";
 
 const ARENA_HALF = 60;
 /** Hold X this long to punch out. */
@@ -428,7 +427,7 @@ export class Game {
           // reached a garage pad on foot: re-mech via the garage
           document.exitPointerLock();
           this.garage.show("PILOT RECOVERED — rebuild and redeploy");
-
+          break;
         case "repaired":
           // a Damage fact was RETRACTED server-side; the snapshot already
           // carries the restored HP — this is purely the sparkle + chime
@@ -510,7 +509,8 @@ export class Game {
         this.ejectSent = false;
       }
       this.flashFeed(`${fact.ejected.player} punched out — pilot on foot`);
-
+      return;
+    }
     // limb regrowth: the recorded destruction patch runs in reverse
     // (paperfold invertPatch) and papermold re-judges — SENSORS OFFLINE
     // un-flips when the head regrows
@@ -814,12 +814,12 @@ export class Game {
       rim.rotation.x = -Math.PI / 2;
       rim.position.set(px, 0.1, pz);
       this.scene.add(pad, rim);
-
+    }
     // repair depot pads: glowing green-cross landmarks (mirrors DEPOTS)
-    const padMat = new THREE.MeshLambertMaterial({ color: 0x123a24, emissive: 0x0c4a26, flatShading: true });
+    const depotMat = new THREE.MeshLambertMaterial({ color: 0x123a24, emissive: 0x0c4a26, flatShading: true });
     const crossMat = new THREE.MeshBasicMaterial({ color: 0x5cff9b });
     for (const [dx, dz] of DEPOTS) {
-      const pad = new THREE.Mesh(new THREE.BoxGeometry(DEPOT_RADIUS * 2, 0.3, DEPOT_RADIUS * 2), padMat);
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(DEPOT_RADIUS * 2, 0.3, DEPOT_RADIUS * 2), depotMat);
       pad.position.set(dx, 0.15, dz);
       this.scene.add(pad);
       for (const [w, d] of [

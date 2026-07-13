@@ -16,8 +16,7 @@ export type Fact =
   | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } }
   | { terrain_destroyed: { event_id: number; structure: string; voxel: string; by: string; at_ms: number } }
   | { name_bound: { event_id: number; player: string; name: string; at_ms: number } }
-  | { ejected: { event_id: number; player: string; at_ms: number } };
-
+  | { ejected: { event_id: number; player: string; at_ms: number } }
   | { part_restored: { event_id: number; player: string; vessel: string; at_ms: number } };
 
 export type MechView = {
@@ -77,8 +76,7 @@ export type ServerMsg =
   | { type: "reject"; reason: string }
   | { type: "sensor"; results: SensorHit[] }
   | { type: "obituary"; by_name: string; times: number }
-  | { type: "pilot_docked" };
-
+  | { type: "pilot_docked" }
   /** A depot retracted one Damage fact: visuals hint only — the retraction
    *  already corrected the log; snapshots carry the restored HP. */
   | { type: "repaired"; player: string; vessel: string; amount: number };
