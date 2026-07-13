@@ -152,6 +152,10 @@ fn describe(fact: &Fact) -> Option<(String, u64)> {
             format!("[{event_id}] {player} is piloted by {name}"),
             *at_ms,
         )),
+        Fact::Ejected { event_id, player, at_ms } => Some((
+            format!("[{event_id}] {player} punched out — pilot on foot, mech running uncrewed"),
+            *at_ms,
+        )),
         Fact::Damage { .. } => None,
     }
 }

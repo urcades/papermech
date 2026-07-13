@@ -172,7 +172,7 @@ export class Garage {
         <p class="budget ${okBudget ? "" : "over"}">${cost} / ${BUDGET} pts</p>
         <button id="deploy" ${okBudget && okProfile ? "" : "disabled"}>DEPLOY</button>
         <div id="career" class="career"></div>
-        <p class="hint">WASD move · mouse aim · click fire (hold to charge lasers) · 1/2 weapons · space jump · 2×space jets · shift dash</p>
+        <p class="hint">WASD move · mouse aim · click fire (hold to charge lasers) · 1/2 weapons · space jump · 2×space jets · shift dash · hold X eject</p>
       </div>`;
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-chassis]").forEach((b) => {

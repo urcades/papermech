@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
-    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, COLLAPSE_CAP, CRUSH_CAP_PER_CASCADE, CRUSH_DMG_PER_VOXEL, CRUSH_RADIUS, DASH_COOLDOWN_MS, DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, FUEL_IGNITE_CORE, FUEL_IGNITE_PACK, FUEL_JET_FACTOR, FUEL_LEAK_DRAIN, FUEL_LEAK_HP, GRAVITY, HYPER_BURST_COOLDOWN_MS, HYPER_BURST_COST, HYPER_BURST_DECAY, HYPER_BURST_MULT, INPUT_STALE_MS, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, OVERSHIELD_DELAY_MS, OVERSHIELD_MAX, OVERSHIELD_REGEN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TERRAIN_SALVAGE_EVERY, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE, WEAPON_VESSEL_HP,
+    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, COLLAPSE_CAP, CRUSH_CAP_PER_CASCADE, CRUSH_DMG_PER_VOXEL, CRUSH_RADIUS, DASH_COOLDOWN_MS, DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, FUEL_IGNITE_CORE, FUEL_IGNITE_PACK, FUEL_JET_FACTOR, FUEL_LEAK_DRAIN, FUEL_LEAK_HP, GRAVITY, HYPER_BURST_COOLDOWN_MS, HYPER_BURST_COST, HYPER_BURST_DECAY, HYPER_BURST_MULT, INPUT_STALE_MS, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, OVERSHIELD_DELAY_MS, OVERSHIELD_MAX, OVERSHIELD_REGEN, PART_TTL_MS, PILOT_CRUSH_RADIUS, PILOT_JUMP_IMPULSE, PILOT_SPEED, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TERRAIN_SALVAGE_EVERY, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE, WEAPON_VESSEL_HP,
 };
 use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
@@ -97,6 +97,9 @@ pub struct Mech {
     pub alive: bool,
     pub armor: BTreeMap<String, u32>,
     pub vy: f64,
+    /// true after the pilot ejected: the mech is a HUSK — no input, no
+    /// fire, but its hitboxes and remaining vessel_hp stay live targets.
+    pub pilot_out: bool,
     pub energy: f64,
     pub energy_max: f64,
     pub ammo: [Option<i64>; 2],
@@ -239,6 +242,26 @@ pub struct DroppedPart {
     expires_ms: u64,
 }
 
+/// An on-foot pilot: one tiny vessel of a target, killed by ANY damage.
+pub struct Pilot {
+    pub player_id: String,
+    pub pos: Vec3,
+    pub yaw: f64,
+    pub vy: f64,
+    /// set once the pilot has reached a garage pad (re-mech ready)
+    pub docked: bool,
+    input: InputState,
+    input_at_ms: u64,
+    jump_latch: bool,
+}
+
+impl Pilot {
+    /// The pilot's single small hitbox: a 0.5 x 1.2 x 0.5 AABB on the ground.
+    pub fn aabb(&self) -> Aabb {
+        Aabb::centered(Vec3::new(self.pos.x, self.pos.y + 0.6, self.pos.z), Vec3::new(0.25, 0.6, 0.25))
+    }
+}
+
 struct Projectile {
     owner: String,
     pos: Vec3,
@@ -250,6 +273,7 @@ struct Projectile {
 
 pub struct World {
     mechs: BTreeMap<String, Mech>,
+    pilots: BTreeMap<String, Pilot>,
     projectiles: Vec<Projectile>,
     obstacles: Vec<Aabb>,
     structures: Vec<VoxelStructure>,
@@ -518,7 +542,7 @@ impl World {
     }
 
     pub fn with_structures(obstacles: Vec<Aabb>, structures: Vec<VoxelStructure>) -> World {
-        World { mechs: BTreeMap::new(), projectiles: Vec::new(), obstacles, structures, tracers: Vec::new(), dropped: Vec::new(), next_part_id: 0, now_ms: 0, next_event_id: 0 }
+        World { mechs: BTreeMap::new(), pilots: BTreeMap::new(), projectiles: Vec::new(), obstacles, structures, tracers: Vec::new(), dropped: Vec::new(), next_part_id: 0, now_ms: 0, next_event_id: 0 }
     }
 
     pub fn obstacles(&self) -> &[Aabb] {
@@ -531,6 +555,14 @@ impl World {
 
     pub fn mech(&self, id: &str) -> Option<&Mech> {
         self.mechs.get(id)
+    }
+
+    /// Test-only teleport: reposition an on-foot pilot.
+    #[cfg(test)]
+    pub fn set_pilot_pos(&mut self, id: &str, pos: Vec3) {
+        if let Some(p) = self.pilots.get_mut(id) {
+            p.pos = pos;
+        }
     }
 
     /// Test-only surgical strike: remove a vessel outright (no facts).
@@ -686,6 +718,7 @@ impl World {
     }
 
     pub fn spawn_mech(&mut self, id: &str, name: &str, spec: MechSpec, x: f64, z: f64, yaw: f64) {
+        self.pilots.remove(id); // re-mech: the fresh body carries a fresh pilot
         let vessel_hp = spec.vessel_hp.clone();
         let has_shield_gen = vessel_hp.contains_key("shield-gen");
         let armor = spec.armor.clone();
@@ -708,6 +741,7 @@ impl World {
                 alive: true,
                 armor,
                 vy: 0.0,
+                pilot_out: false,
                 energy: energy_max,
                 energy_max,
                 ammo,
@@ -734,8 +768,93 @@ impl World {
         self.mechs.remove(id);
     }
 
+    pub fn pilot(&self, id: &str) -> Option<&Pilot> {
+        self.pilots.get(id)
+    }
+
+    pub fn pilots(&self) -> impl Iterator<Item = &Pilot> {
+        self.pilots.values()
+    }
+
+    pub fn remove_pilot(&mut self, id: &str) {
+        self.pilots.remove(id);
+    }
+
+    /// Punch out: the mech becomes a husk (keeps its hitboxes and HP, stops
+    /// accepting input) and an on-foot pilot appears just behind it.
+    pub fn eject(&mut self, id: &str) -> Result<(), String> {
+        let Some(m) = self.mechs.get_mut(id) else { return Err("no mech to eject from".into()) };
+        if !m.alive {
+            return Err("dead mechs have no pilot to eject".into());
+        }
+        if m.pilot_out {
+            return Err("already ejected".into());
+        }
+        m.pilot_out = true;
+        m.input = InputState::default();
+        // pop out 2u behind the husk so it never pins its own pilot
+        let pos = Vec3::new(
+            (m.pos.x - m.yaw.sin() * 2.0).clamp(-ARENA_HALF, ARENA_HALF),
+            m.pos.y,
+            (m.pos.z - m.yaw.cos() * 2.0).clamp(-ARENA_HALF, ARENA_HALF),
+        );
+        let yaw = m.yaw;
+        self.pilots.insert(
+            id.to_string(),
+            Pilot {
+                player_id: id.to_string(),
+                pos,
+                yaw,
+                vy: 0.0,
+                docked: false,
+                input: InputState::default(),
+                input_at_ms: u64::MAX,
+                jump_latch: false,
+            },
+        );
+        Ok(())
+    }
+
+    /// Mark pilots standing within `radius` (horizontal) of a pad as docked.
+    /// Returns (player, pad index) for each NEWLY docked pilot.
+    pub fn dock_pilots(&mut self, pads: &[(f64, f64)], radius: f64) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for p in self.pilots.values_mut() {
+            if p.docked {
+                continue;
+            }
+            let hit = pads
+                .iter()
+                .position(|&(x, z)| (p.pos.x - x).hypot(p.pos.z - z) <= radius && p.pos.y < 2.0);
+            if let Some(i) = hit {
+                p.docked = true;
+                out.push((p.player_id.clone(), i));
+            }
+        }
+        out
+    }
+
     pub fn set_input(&mut self, id: &str, input: InputState) {
+        if let Some(p) = self.pilots.get_mut(id) {
+            // on foot: movement + jump only (fire/jets/dash/burst are dead metal)
+            p.input_at_ms = self.now_ms;
+            if input.jump {
+                p.jump_latch = true;
+            }
+            p.input = InputState {
+                throttle: input.throttle.clamp(-1.0, 1.0),
+                strafe: input.strafe.clamp(-1.0, 1.0),
+                turn: input.turn.clamp(-0.5, 0.5),
+                pitch: input.pitch.clamp(-1.4, 1.4),
+                jump: input.jump,
+                ..InputState::default()
+            };
+            return;
+        }
         if let Some(m) = self.mechs.get_mut(id) {
+            if m.pilot_out {
+                return; // husks do not accept input
+            }
             m.input_at_ms = self.now_ms;
             if input.jump {
                 m.jump_latch = true;
@@ -776,8 +895,23 @@ impl World {
         let mut facts = Vec::new();
 
         let stomps = self.step_movement(dt, now_ms);
+        self.step_pilots(dt, now_ms);
         // (shooter, victim, vessel, amount) damage applications this tick
         let mut hits: Vec<(String, String, String, i64)> = Vec::new();
+        // a live mech WALKING over an on-foot pilot crushes it
+        for p in self.pilots.values() {
+            for m in self.mechs.values() {
+                if !m.alive || m.pilot_out {
+                    continue; // husks and wrecks crush nobody
+                }
+                let close = (m.pos.x - p.pos.x).hypot(m.pos.z - p.pos.z) < PILOT_CRUSH_RADIUS
+                    && (m.pos.y - p.pos.y).abs() < 1.0;
+                if close {
+                    hits.push((m.id.clone(), p.player_id.clone(), "pilot".to_string(), 1));
+                    break;
+                }
+            }
+        }
         // hard landings crush whoever is underneath
         for (stomper, impact, at) in stomps {
             let damage = (((impact - STOMP_MIN_SPEED) * STOMP_DMG_PER_SPEED) as i64).min(150);
@@ -806,6 +940,15 @@ impl World {
                     .cloned()
                 {
                     hits.push((stomper.clone(), other.id.clone(), vessel, damage));
+                }
+            }
+            // stomp proximity is instantly lethal to an on-foot pilot
+            for p in self.pilots.values() {
+                let close = (p.pos.x - at.x).abs() < STOMP_RADIUS
+                    && (p.pos.z - at.z).abs() < STOMP_RADIUS
+                    && (p.pos.y - at.y).abs() < 3.0;
+                if close {
+                    hits.push((stomper.clone(), p.player_id.clone(), "pilot".to_string(), damage));
                 }
             }
         }
@@ -842,7 +985,8 @@ impl World {
         // borrow dance: mechs are mutated below, so lift the structures out
         let structures = std::mem::take(&mut self.structures);
         for m in self.mechs.values_mut() {
-            if !m.alive {
+            if !m.alive || m.pilot_out {
+                // wrecks and uncrewed husks: inert (no movement, no drains)
                 m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
                 continue;
             }
@@ -978,6 +1122,54 @@ impl World {
         stomps
     }
 
+    /// On-foot pilot kinematics: walk at PILOT_SPEED, jump, gravity. No
+    /// jets, no dash, no burst, no fire — the eject seat carried nothing.
+    fn step_pilots(&mut self, dt: f64, now_ms: u64) {
+        let obstacles = &self.obstacles;
+        let structures = &self.structures;
+        for p in self.pilots.values_mut() {
+            if p.input_at_ms != u64::MAX && now_ms > p.input_at_ms + INPUT_STALE_MS {
+                p.input = InputState::default();
+            }
+            p.yaw += p.input.turn;
+            let (fx, fz) = (p.yaw.sin(), p.yaw.cos());
+            let (rx, rz) = (p.yaw.cos(), -p.yaw.sin());
+            let vx = (fx * p.input.throttle + rx * p.input.strafe) * PILOT_SPEED;
+            let vz = (fz * p.input.throttle + rz * p.input.strafe) * PILOT_SPEED;
+            let ground = Self::ground_y(obstacles, structures, p.pos.x, p.pos.z, p.pos.y);
+            let grounded = p.pos.y <= ground + 1e-6;
+            if (p.input.jump || p.jump_latch) && grounded {
+                p.vy = PILOT_JUMP_IMPULSE;
+            }
+            p.jump_latch = false;
+            if !grounded {
+                p.vy -= GRAVITY * dt;
+            }
+            p.pos.y = (p.pos.y + p.vy * dt).min(CEILING);
+            let mut nx = (p.pos.x + vx * dt).clamp(-ARENA_HALF, ARENA_HALF);
+            let mut nz = (p.pos.z + vz * dt).clamp(-ARENA_HALF, ARENA_HALF);
+            // human-sized blocking window (a pilot is 1.2u tall, not 3.5)
+            let blocks = |x: f64, z: f64, y: f64| {
+                obstacles.iter().any(|o| {
+                    o.contains_xz(x, z, 0.4) && o.max.y > y + 0.1 && o.min.y < y + 1.2
+                }) || structures.iter().any(|s| s.blocks(x, z, y, 0.4))
+            };
+            if blocks(nx, p.pos.z, p.pos.y) {
+                nx = p.pos.x;
+            }
+            if blocks(nx, nz, p.pos.y) {
+                nz = p.pos.z;
+            }
+            p.pos.x = nx;
+            p.pos.z = nz;
+            let ground = Self::ground_y(obstacles, structures, p.pos.x, p.pos.z, p.pos.y.max(ground));
+            if p.pos.y <= ground {
+                p.pos.y = ground;
+                p.vy = 0.0;
+            }
+        }
+    }
+
     fn aim_dir(yaw: f64, pitch: f64) -> Vec3 {
         Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos())
     }
@@ -1021,6 +1213,17 @@ impl World {
                 }
             }
         }
+        // on-foot pilots are a single tiny vessel named "pilot"
+        for p in self.pilots.values() {
+            if p.player_id == exclude {
+                continue;
+            }
+            if let Some(t) = p.aabb().ray_hit(origin, dir, tmax) {
+                if t < obstacle_t && best.as_ref().is_none_or(|(bt, _, _)| t < *bt) {
+                    best = Some((t, p.player_id.clone(), "pilot".to_string()));
+                }
+            }
+        }
         best
     }
 
@@ -1044,7 +1247,7 @@ impl World {
                 } else {
                     (0.0, 0.0)
                 };
-                (m.input.fire, m.eye(), Self::aim_dir(m.yaw + sy, m.pitch + sp), m.spec.weapons, m.alive)
+                (m.input.fire, m.eye(), Self::aim_dir(m.yaw + sy, m.pitch + sp), m.spec.weapons, m.alive && !m.pilot_out)
             };
             if !alive {
                 continue;
@@ -1164,6 +1367,22 @@ impl World {
                                 .cloned()
                             {
                                 slashes.push((other.id.clone(), vessel_hit));
+                            }
+                        }
+                        // a blade arc catches on-foot pilots too
+                        for p in self.pilots.values() {
+                            if p.player_id == id {
+                                continue;
+                            }
+                            let dx = p.pos.x - my_pos.x;
+                            let dz = p.pos.z - my_pos.z;
+                            if (dx * dx + dz * dz).sqrt() > BLADE_RANGE || (p.pos.y - my_pos.y).abs() > 4.0 {
+                                continue;
+                            }
+                            let bearing = dx.atan2(dz);
+                            let off = (bearing - yaw).sin().atan2((bearing - yaw).cos()).abs();
+                            if off <= BLADE_ARC_DEG.to_radians() {
+                                slashes.push((p.player_id.clone(), "pilot".to_string()));
                             }
                         }
                         // the swing itself is always visible
@@ -1307,6 +1526,15 @@ impl World {
                 if m.vessel_aabb(vessel).center().dist(at) <= p.splash_radius {
                     hits.push((p.owner.clone(), m.id.clone(), vessel.clone(), p.splash_damage));
                 }
+            }
+        }
+        // any splash reaching an on-foot pilot is lethal
+        for pilot in self.pilots.values() {
+            if pilot.player_id == direct_victim && direct_vessel == "pilot" {
+                continue;
+            }
+            if pilot.aabb().center().dist(at) <= p.splash_radius {
+                hits.push((p.owner.clone(), pilot.player_id.clone(), "pilot".to_string(), p.splash_damage));
             }
         }
     }
@@ -1480,6 +1708,15 @@ impl World {
         // that run through the exact same pipeline (deterministic, no RNG).
         let mut queue: std::collections::VecDeque<(String, String, String, i64)> = hits.into();
         while let Some((shooter, victim, vessel, amount)) = queue.pop_front() {
+            // on-foot pilots: ANY damage kills instantly — a real Kill for
+            // the shooter and a real death for the victim
+            if vessel == "pilot" {
+                if amount > 0 && self.pilots.remove(&victim).is_some() {
+                    let event_id = self.next_fact_id();
+                    facts.push(Fact::Kill { event_id, killer: shooter, victim, at_ms: now_ms });
+                }
+                continue;
+            }
             let Some(m) = self.mechs.get_mut(&victim) else { continue };
             if !m.alive || m.shielded(now_ms) {
                 // aegis full-invuln trumps everything; the overshield does
@@ -1531,6 +1768,7 @@ impl World {
                 }
                 let mut drop_idx = self.next_part_id as usize;
                 if vessel == "core" {
+                    let husk = self.mechs[&victim].pilot_out;
                     self.mechs.get_mut(&victim).unwrap().alive = false;
                     // the wreck sheds everything still attached
                     self.shed_vessel(&victim, "core", &mut drop_idx);
@@ -1539,8 +1777,22 @@ impl World {
                     for v in remaining {
                         self.shed_vessel(&victim, &v, &mut drop_idx);
                     }
-                    let event_id = self.next_fact_id();
-                    facts.push(Fact::Kill { event_id, killer: shooter, victim, at_ms: now_ms });
+                    if husk {
+                        // killing an uncrewed husk is demolition, not a kill:
+                        // shed everything, log the core loss, remove the hulk
+                        let event_id = self.next_fact_id();
+                        facts.push(Fact::PartDestroyed {
+                            event_id,
+                            victim: victim.clone(),
+                            vessel: "core".to_string(),
+                            by: shooter,
+                            at_ms: now_ms,
+                        });
+                        self.mechs.remove(&victim);
+                    } else {
+                        let event_id = self.next_fact_id();
+                        facts.push(Fact::Kill { event_id, killer: shooter, victim, at_ms: now_ms });
+                    }
                 } else {
                     self.shed_vessel(&victim, &vessel, &mut drop_idx);
                     let event_id = self.next_fact_id();
@@ -2644,6 +2896,161 @@ mod tests {
         w.apply_terrain_damage(vec![("a".into(), 0, [0, 0, 0], 999)], 0, &mut facts);
         assert_eq!(count_terrain(&facts), 1, "no cascade on an elevated deck: {facts:?}");
         assert!(w.structures[0].live(1, 0, 0) && w.structures[0].live(0, 0, 1) && w.structures[0].live(1, 0, 1));
+    }
+
+    // ---- pilot ejection -------------------------------------------------------
+
+    #[test]
+    fn eject_turns_the_mech_into_a_husk() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        w.eject("a").unwrap();
+        let m = w.mech("a").unwrap();
+        assert!(m.pilot_out && m.alive);
+        assert!(w.pilot("a").is_some(), "pilot must be on foot");
+        // double-eject rejected; dead mechs too
+        assert!(w.eject("a").unwrap_err().contains("already"));
+        // husk ignores input even with no pilot to swallow it:
+        // full throttle moves nothing (and fires nothing)
+        w.remove_pilot("a");
+        let pos = w.mech("a").unwrap().pos;
+        let mut inp = input(1.0, 0.0);
+        inp.fire = [true, false];
+        tick(&mut w, "a", inp);
+        assert_eq!(w.mech("a").unwrap().pos, pos);
+        assert!(w.take_tracers().is_empty(), "husk must not fire");
+    }
+
+    #[test]
+    fn husk_is_still_shootable_and_sheds_without_a_kill() {
+        let mut w = world();
+        spawn_facing_neg_z(&mut w, "a", &["cannon"], 40.0);
+        spawn(&mut w, "b", "biped", &["mg"], (0.0, 20.0));
+        w.eject("b").unwrap();
+        w.remove_pilot("b"); // pilot walks away; the husk stays a target
+        // hitscan still lands on the husk's core
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        let facts = tick(&mut w, "a", inp);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, vessel, .. } if victim == "b" && vessel == "core")),
+            "{facts:?}"
+        );
+        // demolish the core outright: sheds + PartDestroyed(core), NO Kill
+        let mut facts = Vec::new();
+        w.apply_damage(vec![("a".into(), "b".into(), "core".into(), 999)], w.now_ms, &mut facts);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { victim, vessel, by, .. } if victim == "b" && vessel == "core" && by == "a")),
+            "{facts:?}"
+        );
+        assert!(
+            !facts.iter().any(|f| matches!(f, crate::model::Fact::Kill { .. })),
+            "husk demolition must NOT count as killing the pilot: {facts:?}"
+        );
+        assert!(w.mech("b").is_none(), "demolished husk is removed");
+        assert!(w.dropped_parts().any(|p| matches!(p.kind, PartKind::Weapon(_))), "husk sheds its salvage");
+    }
+
+    #[test]
+    fn pilot_walks_and_jumps_but_slowly() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.eject("a").unwrap();
+        let z0 = w.pilot("a").unwrap().pos.z;
+        tick(&mut w, "a", input(1.0, 0.0)); // input routes to the pilot now
+        let p = w.pilot("a").unwrap();
+        assert!((p.pos.z - z0 - 9.0 * 0.05).abs() < 1e-9, "pilot speed 9, got dz = {}", p.pos.z - z0);
+        // jump: impulse 8 from the ground
+        let mut jump = input(0.0, 0.0);
+        jump.jump = true;
+        tick(&mut w, "a", jump);
+        assert!(w.pilot("a").unwrap().pos.y > 0.0, "pilot must jump");
+        // gravity brings them back down
+        for _ in 0..40 {
+            tick(&mut w, "a", input(0.0, 0.0));
+        }
+        assert_eq!(w.pilot("a").unwrap().pos.y, 0.0);
+        // jets do nothing on foot
+        let mut jet = input(0.0, 0.0);
+        jet.jet = true;
+        tick(&mut w, "a", jet);
+        assert_eq!(w.pilot("a").unwrap().pos.y, 0.0, "no jets on foot");
+    }
+
+    #[test]
+    fn any_damage_kills_the_pilot_with_shooter_credit() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.eject("a").unwrap();
+        let mut facts = Vec::new();
+        w.apply_damage(vec![("b".into(), "a".into(), "pilot".into(), 1)], w.now_ms, &mut facts);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Kill { killer, victim, .. } if killer == "b" && victim == "a")),
+            "one point of damage must kill the pilot: {facts:?}"
+        );
+        assert!(w.pilot("a").is_none(), "dead pilots leave the field");
+    }
+
+    #[test]
+    fn hitscan_finds_the_tiny_pilot_hitbox() {
+        let mut w = world();
+        spawn_facing_neg_z(&mut w, "a", &["cannon"], 10.0);
+        spawn(&mut w, "b", "biped", &[], (0.0, 2.0));
+        w.eject("b").unwrap();
+        w.remove_mech("b"); // clear the husk so only the pilot can be hit
+        // pilot popped 2u behind the mech (yaw 0 -> -z): at z = 0, x = 0
+        let p = w.pilot("b").unwrap().pos;
+        // aim from a's eye (0, 3, 10) down at the pilot's center (y 0.6)
+        let dz = p.z - 10.0;
+        let mut inp = input(0.0, 0.0);
+        inp.pitch = ((0.6 - 3.0) / dz.abs()).atan();
+        inp.fire = [true, false];
+        let facts = tick(&mut w, "a", inp);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Kill { killer, victim, .. } if killer == "a" && victim == "b")),
+            "hitscan must kill the on-foot pilot: {facts:?}"
+        );
+    }
+
+    #[test]
+    fn a_mech_walking_over_a_pilot_crushes_it() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.eject("a").unwrap();
+        // the pilot pops 2u behind — outside the 1.5u crush ring of its own
+        // husk (which could not crush anyway); a live enemy strolls over it
+        let at = w.pilot("a").unwrap().pos;
+        spawn(&mut w, "b", "biped", &[], (at.x + 0.5, at.z));
+        let facts = w.step(w.now_ms + 50);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Kill { killer, victim, .. } if killer == "b" && victim == "a")),
+            "walkover must crush the pilot: {facts:?}"
+        );
+        assert!(w.pilot("a").is_none());
+    }
+
+    #[test]
+    fn husks_do_not_crush_their_own_pilot() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.eject("a").unwrap();
+        // walk the pilot right up against the husk: still alive
+        for _ in 0..10 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.pilot("a").is_some(), "an uncrewed husk crushes nobody");
+    }
+
+    #[test]
+    fn pad_docking_flags_the_pilot_once() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (-48.0, -48.0));
+        w.eject("a").unwrap();
+        let pads = [(-48.0, -48.0), (48.0, 48.0)];
+        let newly = w.dock_pilots(&pads, 4.0);
+        assert_eq!(newly, vec![("a".to_string(), 0)]);
+        assert!(w.pilot("a").unwrap().docked);
+        assert!(w.dock_pilots(&pads, 4.0).is_empty(), "docking reported once");
     }
 
     #[test]

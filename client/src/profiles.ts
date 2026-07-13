@@ -102,6 +102,7 @@ export function judgeReasons(body: Body, profileId: string): string[] {
 export function statusLines(body: Body, chassis: ChassisKind): string[] {
   const lines: string[] = [];
   if (!isAlive(body)) return ["CORE DESTROYED"];
+  if (!isCrewed(body)) lines.push("UNCREWED");
   if (!isMobile(body, chassis)) lines.push("MOBILITY LOST");
   if (!isArmed(body)) lines.push("DISARMED");
   if (!isSensing(body)) lines.push("SENSORS OFFLINE");

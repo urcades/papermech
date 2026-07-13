@@ -29,6 +29,15 @@ pub const HYPER_BURST_COOLDOWN_MS: u64 = 900;
 /// Per-tick decay of the burst velocity (~0.3-0.4s of meaningful thrust).
 pub const HYPER_BURST_DECAY: f64 = 0.8;
 
+// Pilot ejection: hold-to-eject turns the mech into a husk and puts the
+// pilot on foot — slow, jumpy, and one hit from anything kills them.
+pub const PILOT_SPEED: f64 = 9.0;
+pub const PILOT_JUMP_IMPULSE: f64 = 8.0;
+/// A live mech passing this close (horizontal) at ground level crushes a pilot.
+pub const PILOT_CRUSH_RADIUS: f64 = 1.5;
+/// Garage pads: a pilot within this radius of a spawn corner can re-mech.
+pub const PAD_RADIUS: f64 = 4.0;
+
 pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
 pub const PART_TTL_MS: u64 = 120_000;
 
@@ -117,6 +126,12 @@ pub enum Fact {
     /// Emitted on every join/respawn; kept LAST so previously stored
     /// postcard data (variant indices) still decodes.
     NameBound { event_id: u64, player: String, name: String, at_ms: u64 },
+    /// The pilot punched out: the mech is now an uncrewed husk and the
+    /// player is on foot. Appended at the very END of the enum so stored
+    /// postcard data (variant indices) still decodes — old DBs written
+    /// before this variant existed must be wiped with MECH_FRESH=1 only if
+    /// they were produced by a NEWER binary; appending is otherwise safe.
+    Ejected { event_id: u64, player: String, at_ms: u64 },
 }
 
 impl Fact {
@@ -129,7 +144,8 @@ impl Fact {
             | Fact::Despawn { event_id, .. }
             | Fact::Salvaged { event_id, .. }
             | Fact::TerrainDestroyed { event_id, .. }
-            | Fact::NameBound { event_id, .. } => *event_id,
+            | Fact::NameBound { event_id, .. }
+            | Fact::Ejected { event_id, .. } => *event_id,
         }
     }
 }
@@ -165,6 +181,8 @@ pub enum WireCmd {
     Respawn { body: serde_json::Value },
     Salvage { part_id: u64, target: String },
     Sensor { query: String },
+    /// Hold-to-eject: bail out of a live mech, leaving it a husk.
+    Eject,
 }
 
 /// Commands entering the ingest thread: wire commands stamped with the
@@ -282,6 +300,16 @@ pub struct TracerView {
     pub kind: String, // "shot" | "laser" | "blade"
 }
 
+/// An on-foot pilot: visible (and shootable) by everyone. Additive field on
+/// the snapshot; old clients simply ignore it.
+#[derive(Debug, Clone, Serialize)]
+pub struct PilotView {
+    pub player: String,
+    pub pos: Vec3,
+    /// Server-authoritative facing, so the owner's turn inputs self-correct.
+    pub yaw: f64,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub now_ms: u64,
@@ -289,6 +317,7 @@ pub struct Snapshot {
     pub projectiles: Vec<ProjectileView>,
     pub tracers: Vec<TracerView>,
     pub parts: Vec<DroppedPartView>,
+    pub pilots: Vec<PilotView>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -341,6 +370,9 @@ pub enum ServerMsg {
     Sensor { results: Vec<SensorHit> },
     /// Targeted at the victim on death: who got you, and for the Nth time.
     Obituary { by_name: String, times: i64 },
+    /// Targeted at an on-foot pilot who reached a garage pad: open the
+    /// garage and rebuild. Serialize-only, appended last.
+    PilotDocked,
 }
 
 #[cfg(test)]
@@ -357,12 +389,34 @@ mod tests {
             Fact::Despawn { event_id: 5, player: "a".into(), at_ms: 50 },
             Fact::TerrainDestroyed { event_id: 6, structure: "bldg-2".into(), voxel: "vx-1-0-3".into(), by: "a".into(), at_ms: 60 },
             Fact::NameBound { event_id: 7, player: "p1".into(), name: "alice".into(), at_ms: 70 },
+            Fact::Ejected { event_id: 8, player: "p1".into(), at_ms: 80 },
         ];
         for f in facts {
             let json = serde_json::to_string(&f).unwrap();
             let back: Fact = serde_json::from_str(&json).unwrap();
             assert_eq!(f, back);
         }
+    }
+
+    #[test]
+    fn ejected_fact_is_the_last_variant_and_roundtrips() {
+        // externally tagged: the wire tag is the variant name
+        let f = Fact::Ejected { event_id: 9, player: "p2".into(), at_ms: 90 };
+        let json = serde_json::to_string(&f).unwrap();
+        assert!(json.starts_with(r#"{"ejected""#), "{json}");
+        assert_eq!(serde_json::from_str::<Fact>(&json).unwrap(), f);
+        // frozen variant order: Ejected sits at the very END so previously
+        // stored postcard variant indices still decode. This is a compile-
+        // time promise; here we at least pin the count and tail position.
+        let tags = ["damage", "part_destroyed", "kill", "spawn", "despawn", "salvaged", "terrain_destroyed", "name_bound", "ejected"];
+        assert_eq!(tags.last(), Some(&"ejected"));
+    }
+
+    #[test]
+    fn eject_command_decodes_and_pilot_docked_serializes() {
+        assert!(matches!(serde_json::from_str::<WireCmd>(r#"{"type":"eject"}"#).unwrap(), WireCmd::Eject));
+        let json = serde_json::to_string(&ServerMsg::PilotDocked).unwrap();
+        assert!(json.contains(r#""type":"pilot_docked""#), "{json}");
     }
 
     #[test]

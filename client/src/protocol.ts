@@ -15,7 +15,8 @@ export type Fact =
   | { despawn: { event_id: number; player: string; at_ms: number } }
   | { salvaged: { event_id: number; player: string; part_id: number; kind: string; vessel: string; at_ms: number } }
   | { terrain_destroyed: { event_id: number; structure: string; voxel: string; by: string; at_ms: number } }
-  | { name_bound: { event_id: number; player: string; name: string; at_ms: number } };
+  | { name_bound: { event_id: number; player: string; name: string; at_ms: number } }
+  | { ejected: { event_id: number; player: string; at_ms: number } };
 
 export type MechView = {
   id: string;
@@ -44,7 +45,11 @@ export type Snapshot = {
   projectiles: { pos: Vec3; vel: Vec3 }[];
   tracers: { from: Vec3; to: Vec3; hit: boolean; kind: string }[];
   parts: { id: number; kind: string; pos: Vec3; ammo?: number | null }[];
+  /** On-foot ejected pilots — tiny, visible, and very shootable. */
+  pilots?: PilotView[];
 };
+
+export type PilotView = { player: string; pos: Vec3; yaw: number };
 
 export type ScoreRow = {
   player: string;
@@ -69,7 +74,8 @@ export type ServerMsg =
   | ({ type: "gamestate" } & GameStateView)
   | { type: "reject"; reason: string }
   | { type: "sensor"; results: SensorHit[] }
-  | { type: "obituary"; by_name: string; times: number };
+  | { type: "obituary"; by_name: string; times: number }
+  | { type: "pilot_docked" };
 
 export type InputState = {
   throttle: number;
@@ -98,6 +104,10 @@ export function encodeRespawn(body: Body): string {
 
 export function encodeSalvage(partId: number, target: string): string {
   return JSON.stringify({ type: "salvage", part_id: partId, target });
+}
+
+export function encodeEject(): string {
+  return JSON.stringify({ type: "eject" });
 }
 
 export function encodeSensor(query: string): string {

@@ -218,6 +218,9 @@ pub struct Engine {
     slot_names: BTreeMap<String, String>,
     world: World,
     players: Vec<Player>,
+    /// On-foot pilots who reached a garage pad: player slot -> pad index.
+    /// Cleared on respawn/disconnect; respawn deploys at the docked pad.
+    docked: BTreeMap<String, usize>,
     next_event_id: u64,
     /// Last sim time we forced a Retain expiry with an empty write tx.
     last_expiry_ms: u64,
@@ -265,6 +268,7 @@ impl Engine {
             slot_names: BTreeMap::new(),
             world,
             players: Vec::new(),
+            docked: BTreeMap::new(),
             next_event_id,
             last_expiry_ms: 0,
         }
@@ -353,6 +357,7 @@ impl Engine {
                 }
                 WireCmd::Respawn { body } => self.respawn(conn_id, body),
                 WireCmd::Salvage { part_id, target } => self.salvage(conn_id, part_id, &target),
+                WireCmd::Eject => self.eject(conn_id),
                 WireCmd::Sensor { query } => {
                     let degraded = self.sensor_degraded(conn_id);
                     vec![Outbound::To(conn_id, ServerMsg::Sensor { results: self.sensor.query(&query, degraded) })]
@@ -518,12 +523,33 @@ impl Engine {
         ]
     }
 
+    /// Hold-to-eject arrived: turn the mech into a husk, put the pilot on
+    /// foot, and reify the crew leaving the core as an Ejected fact.
+    fn eject(&mut self, conn_id: u64) -> Vec<Outbound> {
+        let Some(p) = self.player_by_conn(conn_id).cloned() else {
+            return vec![Outbound::To(conn_id, ServerMsg::Reject { reason: "join first".into() })];
+        };
+        match self.world.eject(&p.player_id) {
+            Ok(()) => {
+                let fact = Fact::Ejected { event_id: self.fact_id(), player: p.player_id, at_ms: self.world.now_ms };
+                self.record(std::slice::from_ref(&fact));
+                vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] })]
+            }
+            Err(reason) => vec![Outbound::To(conn_id, ServerMsg::Reject { reason })],
+        }
+    }
+
     fn respawn(&mut self, conn_id: u64, body: serde_json::Value) -> Vec<Outbound> {
         let Some(p) = self.player_by_conn(conn_id).cloned() else {
             return vec![Outbound::To(conn_id, ServerMsg::Reject { reason: "join first".into() })];
         };
-        if self.world.mech(&p.player_id).is_some_and(|m| m.alive) {
+        // a husk (pilot_out) does not count as "alive" for the respawn gate
+        if self.world.mech(&p.player_id).is_some_and(|m| m.alive && !m.pilot_out) {
             return vec![Outbound::To(conn_id, ServerMsg::Reject { reason: "still alive".into() })];
+        }
+        // a pilot on foot must reach a garage pad before re-meching
+        if self.world.pilot(&p.player_id).is_some() && !self.docked.contains_key(&p.player_id) {
+            return vec![Outbound::To(conn_id, ServerMsg::Reject { reason: "pilot on foot — reach a garage pad".into() })];
         }
         let spec = match derive_spec(&body) {
             Ok(s) => s,
@@ -531,7 +557,10 @@ impl Engine {
         };
         let idx = self.players.iter().position(|q| q.conn_id == conn_id).unwrap();
         self.players[idx].body = body;
-        let (x, z, yaw) = SPAWN_POINTS[p.player_id[1..].parse::<usize>().unwrap() - 1];
+        // deploy at the docked pad's corner, else the slot's own corner
+        let pad = self.docked.remove(&p.player_id);
+        let (x, z, yaw) = SPAWN_POINTS[pad.unwrap_or(p.player_id[1..].parse::<usize>().unwrap() - 1)];
+        self.world.remove_pilot(&p.player_id);
         self.world.remove_mech(&p.player_id);
         self.world.spawn_mech(&p.player_id, &p.name, spec, x, z, yaw);
         let bind = Fact::NameBound { event_id: self.fact_id(), player: p.player_id.clone(), name: p.name.clone(), at_ms: self.world.now_ms };
@@ -566,6 +595,8 @@ impl Engine {
         };
         let p = self.players.remove(idx);
         self.world.remove_mech(&p.player_id);
+        self.world.remove_pilot(&p.player_id);
+        self.docked.remove(&p.player_id);
         let fact = Fact::Despawn { event_id: self.fact_id(), player: p.player_id, at_ms: self.world.now_ms };
         self.record(std::slice::from_ref(&fact));
         vec![
@@ -588,13 +619,24 @@ impl Engine {
                 | Fact::Despawn { event_id, .. }
                 | Fact::Salvaged { event_id, .. }
                 | Fact::TerrainDestroyed { event_id, .. }
-                | Fact::NameBound { event_id, .. } => *event_id = id,
+                | Fact::NameBound { event_id, .. }
+                | Fact::Ejected { event_id, .. } => *event_id = id,
+            }
+        }
+        // garage pads: pilots reaching a spawn corner become re-mech ready
+        let pads: Vec<(f64, f64)> = SPAWN_POINTS.iter().map(|&(x, z, _)| (x, z)).collect();
+        let mut docked_msgs = Vec::new();
+        for (player, pad) in self.world.dock_pilots(&pads, crate::model::PAD_RADIUS) {
+            self.docked.insert(player.clone(), pad);
+            if let Some(conn) = self.players.iter().find(|p| p.player_id == player).map(|p| p.conn_id) {
+                docked_msgs.push(Outbound::To(conn, ServerMsg::PilotDocked));
             }
         }
         // Advance the rampage window's clock BEFORE any write: Retain
         // expires aged-out kills at commit time using this value.
         SIM_CLOCK.with(|c| c.set(now_ms));
         let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
+        out.extend(docked_msgs);
         if !facts.is_empty() {
             self.last_expiry_ms = now_ms;
             self.record(&facts);
@@ -685,6 +727,11 @@ impl Engine {
                 .world
                 .dropped_parts()
                 .map(|p| DroppedPartView { id: p.id, kind: p.kind.as_str().to_string(), pos: p.pos, ammo: p.ammo })
+                .collect(),
+            pilots: self
+                .world
+                .pilots()
+                .map(|p| PilotView { player: p.player_id.clone(), pos: p.pos, yaw: p.yaw })
                 .collect(),
         }
     }
@@ -1152,6 +1199,87 @@ mod tests {
         let out = e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Sensor { query: "who deployed".into() } });
         let Outbound::To(2, ServerMsg::Sensor { results }) = &out[0] else { panic!("{out:?}") };
         assert!(!results.iter().any(|h| h.line == crate::sensor::DEGRADED_LINE));
+    }
+
+    #[test]
+    fn eject_emits_the_fact_and_docking_enables_respawn_at_the_pad() {
+        let mut e = fresh("eject");
+        join(&mut e, 1, "alice"); // p1 spawns at (-48, -48) — which IS a pad
+        // eject: broadcast Ejected fact, mech becomes a husk, pilot on foot
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Eject });
+        assert!(
+            out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Event { facts })
+                if facts.iter().any(|f| matches!(f, Fact::Ejected { player, .. } if player == "p1")))),
+            "{out:?}"
+        );
+        assert!(e.world.mech("p1").unwrap().pilot_out);
+        assert!(e.world.pilot("p1").is_some());
+        // ejecting twice is rejected
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Eject });
+        assert!(matches!(&out[0], Outbound::To(1, ServerMsg::Reject { reason }) if reason.contains("already")));
+        // before any tick marks the dock, respawn is gated on the pad
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Respawn { body: body("biped", &["mg"], &[]) } });
+        assert!(matches!(&out[0], Outbound::To(1, ServerMsg::Reject { reason }) if reason.contains("pad")), "{out:?}");
+        // one tick: the pilot stands on their own spawn pad -> PilotDocked
+        let out = e.apply(Cmd::Tick { now_ms: 50 });
+        assert!(out.iter().any(|o| matches!(o, Outbound::To(1, ServerMsg::PilotDocked))), "{out:?}");
+        // the snapshot carries the on-foot pilot for everyone to see
+        assert_eq!(e.snapshot().pilots.len(), 1);
+        assert_eq!(e.snapshot().pilots[0].player, "p1");
+        // docked: respawn deploys a fresh mech at the pad's corner
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Respawn { body: body("biped", &["mg"], &[]) } });
+        assert!(out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Event { .. }))), "{out:?}");
+        let m = e.world.mech("p1").unwrap();
+        assert!(m.alive && !m.pilot_out);
+        assert_eq!((m.pos.x, m.pos.z), (-48.0, -48.0), "deploys at the docked pad corner");
+        assert!(e.world.pilot("p1").is_none(), "the fresh body carries a fresh pilot");
+        assert!(e.snapshot().pilots.is_empty());
+    }
+
+    #[test]
+    fn a_killed_pilot_flows_through_the_normal_kill_machinery() {
+        let mut e = fresh("pilotkill");
+        join(&mut e, 1, "alice"); // p1 at (-48,-48) aims at p2 at (48,48)
+        join(&mut e, 2, "bob");
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Eject });
+        // phase 1: alice pounds the HUSK flat-on until its core is demolished
+        // — sheds and PartDestroyed, but NO Kill, no death for bob
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        let mut now = 0;
+        for i in 0..40u64 {
+            e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: i + 1, input: aim } });
+            now = (i + 1) * 1300;
+            e.apply(Cmd::Tick { now_ms: now });
+            if e.world.mech("p2").is_none() {
+                break;
+            }
+        }
+        assert!(e.world.mech("p2").is_none(), "husk core never demolished");
+        assert!(
+            e.replay(None).iter().any(|f| matches!(f, Fact::PartDestroyed { victim, vessel, .. } if victim == "p2" && vessel == "core")),
+            "husk demolition logs the core loss"
+        );
+        assert!(
+            !e.replay(None).iter().any(|f| matches!(f, Fact::Kill { .. })),
+            "demolishing a husk must never count as a kill"
+        );
+        // phase 2: park bob's pilot on alice's firing diagonal and aim down
+        e.world.set_pilot_pos("p2", crate::model::Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let pitch = ((0.6 - 3.0) / (96.0f64 * std::f64::consts::SQRT_2 / 2.0)).atan();
+        let aim_down = InputState { pitch, fire: [true, false], ..Default::default() };
+        let mut killed = false;
+        for i in 0..40u64 {
+            e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 1000 + i, input: aim_down } });
+            now += 1300;
+            e.apply(Cmd::Tick { now_ms: now });
+            if e.gamestate().scoreboard.iter().any(|r| r.player == "p1" && r.kills == 1) {
+                killed = true;
+                break;
+            }
+        }
+        assert!(killed, "pilot kill must credit the shooter: {:?}", e.gamestate());
+        assert!(e.world.pilot("p2").is_none(), "killed pilot leaves the field");
+        assert!(e.gamestate().scoreboard.iter().any(|r| r.player == "p2" && r.deaths == 1));
     }
 
     #[test]

@@ -9,6 +9,7 @@ import type { Body } from "paperdoll";
 import { MechMirror } from "./damage";
 import { bodyDiagramSvg } from "./diagram";
 import { buildMech } from "./mech";
+import { isCrewed } from "./profiles";
 import type { Fact } from "./protocol";
 
 /** The stand-in body for chronicle reconstruction: a default armed biped. */
@@ -35,6 +36,7 @@ export function describeFact(f: Fact, nameOf: (slot: string) => string = (s) => 
   if ("terrain_destroyed" in f)
     return `${nameOf(f.terrain_destroyed.by)} blasted a hole in ${f.terrain_destroyed.structure}`;
   if ("salvaged" in f) return `${nameOf(f.salvaged.player)} salvaged a ${f.salvaged.kind}`;
+  if ("ejected" in f) return `${nameOf(f.ejected.player)} punched out — pilot on foot`;
   if ("damage" in f)
     return `${nameOf(f.damage.shooter)} hit ${nameOf(f.damage.victim)}'s ${f.damage.vessel} for ${f.damage.amount}`;
   return JSON.stringify(f);
@@ -82,6 +84,10 @@ export function chronicleState(facts: Fact[], cursor: number): Map<string, Pilot
       applySafe(at(f.part_destroyed.victim), f);
     } else if ("salvaged" in f) {
       applySafe(at(f.salvaged.player), f);
+    } else if ("ejected" in f) {
+      // the crew element leaves the core: the mech reads UNCREWED, but the
+      // PLAYER is alive on foot — departed-mech, not a death
+      applySafe(at(f.ejected.player), f);
     }
   }
   return pilots;
@@ -151,7 +157,7 @@ export class Chronicle {
       .filter((p) => p.mirror)
       .map(
         (p) => `<div class="chron-mech ${p.present ? "" : "gone"}">
-          <h2>${p.name} <small>${p.slot}${p.alive ? "" : " · DESTROYED"}${p.present ? "" : " · departed"}</small></h2>
+          <h2>${p.name} <small>${p.slot}${p.alive ? "" : " · DESTROYED"}${p.alive && !isCrewed(p.mirror!.body) ? " · UNCREWED" : ""}${p.present ? "" : " · departed"}</small></h2>
           ${bodyDiagramSvg(p.mirror!.body, {}, "inv-svg chron-svg")}
         </div>`,
       )

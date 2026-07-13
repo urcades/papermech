@@ -90,7 +90,7 @@ node tools/bot.mjs bruiser mg
 WASD move · mouse aim (or Q/E to turn) · click to fire · 1/2 to switch weapons · shift boost-dash
 (intact bipeds dash hard, intact quads dash softer) · **double-tap W/A/S/D
 hyper-burst** (any chassis; 25 energy, 0.9s cooldown) · Tab equipment/salvage
-menu · click canvas to lock pointer.
+menu · **hold X for 0.5s to EJECT** · click canvas to lock pointer.
 
 ## The game
 
@@ -105,6 +105,37 @@ menu · click canvas to lock pointer.
 - **Damage is at part level.** Shoot the legs off a biped and it crawls.
   Shoot an arm off and the weapon goes with it. Core destruction is death —
   back to the garage, rebuild, redeploy. Endless deathmatch; join any time.
+
+## Pilot ejection
+
+Every mech's core has always *contained* the pilot as structure (a crew
+element embedding its own paperdoll body — see "crewed" in profiles.ts).
+Ejection makes that pilot playable, as a last-ditch survival option:
+
+- **Hold X for 0.5s** (an "EJECTING…" HUD hint tracks the hold) to punch
+  out. The server emits an `Ejected` fact; every client derives the same
+  paperfold `removeElement` patch — the crew element leaves the core, the
+  papermold "crewed" profile flips false, and the HUD reads **UNCREWED**.
+- **The mech becomes a HUSK:** it accepts no input and fires nothing, but
+  keeps its hitboxes and remaining vessel HP. Demolishing a husk's core
+  sheds all its salvage and logs `PartDestroyed(core)` — but it is
+  demolition, **not a kill**: the pilot already left, so no Kill fact and
+  no death on the scoreboard.
+- **The pilot is on foot:** 9 u/s, can jump (impulse 8), no jets, no dash,
+  no fire, one tiny 0.5×1.2×0.5 hitbox — and **any** damage (hitscan,
+  splash, blade, stomp proximity) kills instantly, a real Kill for the
+  shooter and a real death for you. A live mech walking within 1.5u
+  simply crushes you. On-foot pilots render as tiny humanoids — the
+  scale gag against 4u mechs is the point.
+- **Garage pads:** the four spawn corners are glowing re-mech pads. Reach
+  within 4u of any pad and the server sends `PilotDocked`; the garage
+  opens ("PILOT RECOVERED — rebuild") and your next deploy lands a fresh
+  mech — fresh pilot included — at *that* pad's corner.
+
+**Persistence note:** `Ejected` is appended at the very END of the frozen
+`Fact` enum, so fact logs written by this build decode older facts fine —
+but a DB containing `Ejected` facts is unreadable by older builds. When
+downgrading (or if a stored DB fails to decode), wipe with `MECH_FRESH=1`.
 
 ## Movement & energy
 
@@ -356,6 +387,8 @@ cd server && cargo test    # 81 tests: parts, sim (incl. hyper-burst), engine + 
 npm test                   # 55 tests: garage builds, profiles, patches, mesh, terrain, chronicle
 cd server && cargo test    # 79 tests: parts, sim, engine + fold views, sensor, career
 npm test                   # 55 tests: garage builds, profiles, patches, mesh, chronicle
+cd server && cargo test    # 115 tests: + pilot ejection (husks, on-foot pilots, pads)
+npm test                   # 78 tests: + eject relay (removeElement patch, UNCREWED)
 ```
 
 ## Layout

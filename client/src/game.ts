@@ -15,9 +15,18 @@ import { Net } from "./net";
 import { salvageableIds } from "./salvage";
 import { statusLines } from "./profiles";
 import { CASCADE_FEED_MIN, TerrainMirror, cellSize, groupTerrainFacts, isDestructible, structureDims, voxelCenter, voxelId, type CityTuple } from "./terrain";
-import type { Fact, GameStateView, InputState, MechView, Snapshot, TerrainStructView } from "./protocol";
+import type { Fact, GameStateView, InputState, MechView, PilotView, Snapshot, TerrainStructView } from "./protocol";
 
 const ARENA_HALF = 60;
+/** Hold X this long to punch out. */
+const EJECT_HOLD_MS = 500;
+/** Garage pad centers — mirrors SPAWN_POINTS in engine.rs. */
+const PADS: [number, number][] = [
+  [-48, -48],
+  [48, 48],
+  [-48, 48],
+  [48, -48],
+];
 const INTERP_DELAY_MS = 70;
 const PIXELATE = 0.35; // render-target scale: the PS1 crunch
 const TINTS = [0xff8844, 0x44aaff, 0x66dd66, 0xdd66dd];
@@ -207,6 +216,29 @@ function makeNameplate(name: string): THREE.Sprite {
   return sprite;
 }
 
+/**
+ * A tiny on-foot pilot: a 0.4u box body + head dot built from a couple of
+ * boxes at ~1/8 mech scale — the scale gag against 4u mechs is the point.
+ */
+function makePilotFigure(): THREE.Group {
+  const g = new THREE.Group();
+  const lambert = (color: number) => new THREE.MeshLambertMaterial({ color, flatShading: true });
+  const suit = lambert(0xffcc55); // high-vis flight suit
+  const dark = lambert(0x241f2b);
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.7, 0.22), suit);
+  body.position.y = 0.55;
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), dark);
+  head.position.y = 1.0;
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.06, 0.04), new THREE.MeshBasicMaterial({ color: 0x66ffee }));
+  visor.position.set(0, 1.02, 0.11);
+  const legL = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.4, 0.16), dark);
+  legL.position.set(-0.1, 0.2, 0);
+  const legR = legL.clone();
+  legR.position.x = 0.1;
+  g.add(body, head, visor, legL, legR);
+  return g;
+}
+
 /** Remote mechs ship as vessel-HP maps; rebuild a render-only pseudo-body. */
 function pseudoBodyFrom(view: MechView): Body {
   const vessels: Record<string, { contains?: { kind: string; type: string; id: string }[] }> = {};
@@ -236,6 +268,11 @@ export class Game {
   private myChassis: ChassisKind = "biped";
   private mirror: MechMirror | null = null;
   private dead = false;
+  /** true after our own eject: the camera and inputs belong to the pilot */
+  private onFoot = false;
+  /** hold-X eject: when the hold began, and whether we already sent it */
+  private ejectStart: number | null = null;
+  private ejectSent = false;
 
   private snapshots: TimedSnapshot[] = [];
   private remotes = new Map<string, RemoteMech>();
@@ -354,6 +391,11 @@ export class Game {
             }
             this.updateOwnSounds(me);
           }
+          // on foot: yaw self-corrects against the PILOT, not the husk
+          const myPilot = this.playerId
+            ? (msg.pilots ?? []).find((p) => p.player === this.playerId)
+            : undefined;
+          if (myPilot) this.serverYaw = myPilot.yaw;
           break;
         }
         case "terrain":
@@ -379,6 +421,11 @@ export class Game {
         case "obituary":
           this.lastObituary = { by_name: msg.by_name, times: msg.times };
           break;
+        case "pilot_docked":
+          // reached a garage pad on foot: re-mech via the garage
+          document.exitPointerLock();
+          this.garage.show("PILOT RECOVERED — rebuild and redeploy");
+          break;
       }
     };
     this.net.onClose = () => this.garage.show("connection lost — refresh to rejoin");
@@ -395,6 +442,9 @@ export class Game {
       this.net.respawn(body);
     }
     this.dead = false;
+    this.onFoot = false;
+    this.ejectStart = null;
+    this.ejectSent = false;
     this.needYawSync = true;
     this.myWeapons = cfg ? [cfg.weapons[0], cfg.weapons[1]] : [null, null];
     this.activeSlot = this.myWeapons[0] ? 0 : 1;
@@ -442,6 +492,18 @@ export class Game {
       return;
     }
     if (!this.playerId || !this.mirror) return;
+    if ("ejected" in fact) {
+      // the relay again: the fact becomes a removeElement patch that pulls
+      // the crew element from the core; papermold "crewed" flips false
+      if (fact.ejected.player === this.playerId) {
+        this.mirror.applyFact(fact);
+        this.onFoot = true;
+        this.ejectStart = null;
+        this.ejectSent = false;
+      }
+      this.flashFeed(`${fact.ejected.player} punched out — pilot on foot`);
+      return;
+    }
     // own mech: run the full relay — patch, re-judge, HUD flips
     if ("salvaged" in fact) {
       if (fact.salvaged.player === this.playerId) {
@@ -471,9 +533,12 @@ export class Game {
           this.garage.setLastLife({
             initial: structuredClone(this.myBody) as Body,
             history: [...this.mirror.history],
-            pilotLost: (this.lastDamage.get(this.playerId) ?? 0) >= 80,
+            // an on-foot pilot shot down is always lost; in the mech a
+            // final blow of >= 80 in one hit kills the pilot with it
+            pilotLost: this.onFoot || (this.lastDamage.get(this.playerId) ?? 0) >= 80,
           });
         }
+        this.onFoot = false;
         this.inventory.hide();
         document.exitPointerLock();
         setTimeout(() => {
@@ -630,6 +695,18 @@ export class Game {
 
   private pushInput(): void {
     if (!this.playerId || this.dead) return;
+    // hold X for 0.5s to punch out (only meaningful while alive and mech'd)
+    if (this.keys.has("KeyX") && !this.onFoot) {
+      const now = performance.now();
+      if (this.ejectStart === null) this.ejectStart = now;
+      else if (!this.ejectSent && now - this.ejectStart >= EJECT_HOLD_MS) {
+        this.ejectSent = true;
+        this.net.eject();
+      }
+    } else {
+      this.ejectStart = null;
+      this.ejectSent = false;
+    }
     // Q/E turn without the mouse (and as a pointer-lock fallback)
     if (this.keys.has("KeyQ")) this.yaw += 0.06;
     if (this.keys.has("KeyE")) this.yaw -= 0.06;
@@ -646,7 +723,10 @@ export class Game {
       jump: this.jumpQueued,
       jet: this.jetHeld,
       burst: this.burstQueued,
-      fire: [this.activeSlot === 0 && this.mouseFire, this.activeSlot === 1 && this.mouseFire],
+      // on foot there is nothing to fire: mouseFire is ignored
+      fire: this.onFoot
+        ? [false, false]
+        : [this.activeSlot === 0 && this.mouseFire, this.activeSlot === 1 && this.mouseFire],
     };
     this.dash = false;
     this.jumpQueued = false;
@@ -695,6 +775,18 @@ export class Game {
         this.scene.add(cap);
       }
     });
+    // garage pads: flat glowing discs at the four spawn corners — an
+    // on-foot pilot who reaches one re-mechs
+    const padMat = new THREE.MeshBasicMaterial({ color: 0x66ffcc, transparent: true, opacity: 0.28 });
+    const rimMat = new THREE.MeshBasicMaterial({ color: 0x66ffcc, transparent: true, opacity: 0.6 });
+    for (const [px, pz] of PADS) {
+      const pad = new THREE.Mesh(new THREE.CylinderGeometry(4, 4, 0.08, 20), padMat);
+      pad.position.set(px, 0.04, pz);
+      const rim = new THREE.Mesh(new THREE.TorusGeometry(4, 0.09, 6, 20), rimMat);
+      rim.rotation.x = -Math.PI / 2;
+      rim.position.set(px, 0.1, pz);
+      this.scene.add(pad, rim);
+    }
     this.scatterClutter();
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
     for (const [x, z, w, d] of [
@@ -897,7 +989,12 @@ export class Game {
         yaw: lerp(ma.yaw, mb.yaw),
       };
     });
-    return { ...b.snap, mechs };
+    const pilots = (b.snap.pilots ?? []).map((pb) => {
+      const pa = (a.snap.pilots ?? []).find((p) => p.player === pb.player);
+      if (!pa) return pb;
+      return { ...pb, pos: { x: lerp(pa.pos.x, pb.pos.x), y: lerp(pa.pos.y, pb.pos.y), z: lerp(pa.pos.z, pb.pos.z) } };
+    });
+    return { ...b.snap, mechs, pilots };
   }
 
   private explodeAt(mechId: string, size: number, vessel?: string): void {
@@ -1066,7 +1163,7 @@ export class Game {
     const seen = new Set<string>();
     for (const m of snap.mechs) {
       seen.add(m.id);
-      if (m.id === this.playerId) {
+      if (m.id === this.playerId && !this.onFoot) {
         // first-person: camera at core height, own mesh hidden
         const h = CORE_HEIGHT[(m.chassis as ChassisKind) ?? "biped"];
         this.camera.position.set(m.pos.x, m.pos.y + h + 0.4, m.pos.z);
@@ -1128,6 +1225,62 @@ export class Game {
       mesh.visible = Boolean(p);
       if (p) mesh.position.set(p.pos.x, p.pos.y, p.pos.z);
     });
+    this.renderPilots(snap);
+  }
+
+  /** On-foot pilots: tiny humanoids (the scale gag against 4u mechs). */
+  private pilotMeshes = new Map<string, THREE.Group>();
+
+  private renderPilots(snap: Snapshot): void {
+    const seen = new Set<string>();
+    for (const p of snap.pilots ?? []) {
+      seen.add(p.player);
+      if (p.player === this.playerId) {
+        // first-person on foot: eye at +1.1, same yaw/pitch controls
+        this.camera.position.set(p.pos.x, p.pos.y + 1.1, p.pos.z);
+        this.camera.rotation.order = "YXZ";
+        this.camera.rotation.y = this.yaw + Math.PI;
+        this.camera.rotation.x = this.pitch;
+        if (Math.abs(this.camera.fov - 75) > 0.01) {
+          this.camera.fov += (75 - this.camera.fov) * 0.15;
+          this.camera.updateProjectionMatrix();
+        }
+        this.renderFootHud(p);
+        continue;
+      }
+      let g = this.pilotMeshes.get(p.player);
+      if (!g) {
+        g = makePilotFigure();
+        this.scene.add(g);
+        this.pilotMeshes.set(p.player, g);
+      }
+      g.position.set(p.pos.x, p.pos.y, p.pos.z);
+      g.rotation.y = p.yaw;
+    }
+    for (const [id, g] of [...this.pilotMeshes]) {
+      if (!seen.has(id)) {
+        this.scene.remove(g);
+        this.pilotMeshes.delete(id);
+      }
+    }
+  }
+
+  /** ON FOOT hud: survival instructions + a bearing hint to the nearest pad. */
+  private renderFootHud(p: PilotView): void {
+    let best: { d: number; dx: number; dz: number } | null = null;
+    for (const [px, pz] of PADS) {
+      const dx = px - p.pos.x;
+      const dz = pz - p.pos.z;
+      const d = Math.hypot(dx, dz);
+      if (!best || d < best.d) best = { d, dx, dz };
+    }
+    const ns = best!.dz > 3 ? "N" : best!.dz < -3 ? "S" : "";
+    const ew = best!.dx > 3 ? "E" : best!.dx < -3 ? "W" : "";
+    const bearing = `${ns}${ew}` || "HERE";
+    this.hud.innerHTML = `
+      <div class="warn">ON FOOT — REACH A GARAGE PAD</div>
+      <div class="meter"><span>PAD</span><small>${bearing} ${Math.round(best!.d)}u</small></div>
+      <div class="parts"><div class="part"><span>pilot</span><span>fragile</span></div></div>`;
   }
 
   private renderHud(me: MechView): void {
@@ -1163,7 +1316,12 @@ export class Game {
           .map((s) => `<div class="warn">${s}</div>`)
           .join("")
       : "";
-    this.hud.innerHTML = `${status}${meters}<div class="weapons">${weaponRow}</div><div class="parts">${parts}</div>`;
+    // hold-X progress hint while the eject timer runs
+    const ejecting =
+      this.ejectStart !== null && !this.onFoot
+        ? `<div class="warn">EJECTING… ${Math.min(100, Math.round(((performance.now() - this.ejectStart) / EJECT_HOLD_MS) * 100))}%</div>`
+        : "";
+    this.hud.innerHTML = `${ejecting}${status}${meters}<div class="weapons">${weaponRow}</div><div class="parts">${parts}</div>`;
   }
 
   private onResize(): void {

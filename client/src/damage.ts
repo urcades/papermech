@@ -17,10 +17,25 @@ import type { Fact } from "./protocol";
  *   that pointed at it (diffBodies generates the lawful entry set; a
  *   severed arm takes its mounted weapon with it for free).
  * - kill: insert the dead status element into the core.
+ * - ejected: remove the crew element from the core — the paperfold
+ *   reification of the pilot leaving; papermold "crewed" flips false.
  */
 export function factToPatch(fact: Fact, body: Body): PaperfoldDocument | null {
+  if ("ejected" in fact) {
+    const after: Body = structuredClone(body) as Body;
+    const core = after.vessels["core"];
+    if (!core?.contains?.some((e) => e.kind === "crew")) return null; // already uncrewed
+    (core as { contains?: unknown[] }).contains = core.contains!.filter((e) => e.kind !== "crew");
+    const d = diffBodies(body, after);
+    if (!d.ok) throw new Error("unlawful eject diff");
+    return d.value;
+  }
   if ("part_destroyed" in fact) {
     const vessel = fact.part_destroyed.vessel;
+    // a husk's core being demolished has no lawful patch against a rooted
+    // body (the root vessel cannot be deleted) — and the pilot is already
+    // out, so the mirror simply stops mattering
+    if (vessel === "core") return null;
     if (!(vessel in body.vessels)) return null; // already gone
     const after: Body = structuredClone(body) as Body;
     delete after.vessels[vessel];
