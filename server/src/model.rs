@@ -15,6 +15,8 @@ pub const ARMOR_PLATE_HP: i64 = 50;
 pub const ARMOR_MAX_PER_VESSEL: usize = 4;
 pub const MAX_PLAYERS: usize = 4;
 pub const KILL_FEED_LEN: usize = 8;
+/// Sliding "kills in the last N ms" window behind the rampage HUD callouts.
+pub const RAMPAGE_WINDOW_MS: u64 = 30_000;
 
 pub const DASH_IMPULSE: f64 = 30.0;
 pub const DASH_COOLDOWN_MS: u64 = 1200;
@@ -184,6 +186,34 @@ pub enum Query {
     Career,
     /// The full ordered fact log (the demo file), optionally capped.
     Replay { limit: Option<usize> },
+    /// Damage-distribution analytics from the Histogram + Stats sinks.
+    Analytics,
+}
+
+/// Damage-per-shot distribution, maintained incrementally by the fold
+/// pipeline (Histogram over Damage.amount + Stats moments). Quantiles are
+/// bucket-accurate (1 damage point per bucket).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AnalyticsView {
+    pub shots: i64,
+    pub mean: Option<f64>,
+    pub stddev: Option<f64>,
+    pub p50: Option<i64>,
+    pub p90: Option<i64>,
+    pub p99: Option<i64>,
+}
+
+/// The durable per-pilot-NAME profile row held in the career KeyedStream.
+/// Updated incrementally as facts apply; killed_by counts back the nemesis
+/// surface and the on-death obituary ("killed by X — Nth time").
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CareerProfile {
+    pub kills: i64,
+    pub deaths: i64,
+    pub damage_dealt: i64,
+    pub parts_lost: i64,
+    /// killer name -> times they killed this pilot
+    pub killed_by: BTreeMap<String, i64>,
 }
 
 /// One all-time career row, keyed by pilot name (not slot).
@@ -194,6 +224,8 @@ pub struct CareerRow {
     pub deaths: i64,
     pub damage_dealt: i64,
     pub parts_lost: i64,
+    /// The pilot NAME that has killed this pilot the most, if anyone has.
+    pub nemesis: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
@@ -261,6 +293,8 @@ pub struct Snapshot {
 pub struct GameStateView {
     pub scoreboard: Vec<ScoreRow>,
     pub kill_feed: Vec<Fact>,
+    /// (player slot, kills within the last RAMPAGE_WINDOW_MS), nonzero only.
+    pub rampage: Vec<(String, i64)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -303,6 +337,8 @@ pub enum ServerMsg {
     Gamestate(GameStateView),
     Reject { reason: String },
     Sensor { results: Vec<SensorHit> },
+    /// Targeted at the victim on death: who got you, and for the Nth time.
+    Obituary { by_name: String, times: i64 },
 }
 
 #[cfg(test)]

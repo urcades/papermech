@@ -5,11 +5,13 @@
 //! The pipeline uses fn pointers (not closures) so its type is nameable and
 //! `Engine` can own the `Stream` in an ordinary struct field.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use fold::pipeline::{Aggregate, KeyBy, terminal};
-use fold::stream::Stream;
+use fold::pipeline::{Aggregate, Filter, KeyBy, Keyed, Map, Retain, ScoreBy, terminal};
+use fold::stream::{KeyedStream, Stream};
 
 use crate::model::*;
 use crate::parts::derive_spec;
@@ -57,11 +59,84 @@ fn step_count_part(acc: &mut i64, f: &Fact, delta: isize) {
         *acc += delta as i64;
     }
 }
+fn is_kill(f: &Fact) -> bool {
+    matches!(f, Fact::Kill { .. })
+}
+fn is_damage(f: &Fact) -> bool {
+    matches!(f, Fact::Damage { .. })
+}
+fn score_event_id(f: &Fact) -> u64 {
+    f.event_id()
+}
+fn score_damage_amount(f: &Fact) -> i64 {
+    match f {
+        Fact::Damage { amount, .. } => *amount,
+        _ => 0,
+    }
+}
+fn damage_amount_f64(f: &Fact) -> f64 {
+    score_damage_amount(f) as f64
+}
+fn bucket_identity(amount: &i64) -> i64 {
+    *amount
+}
+fn kill_pair(f: &Fact) -> Keyed<String, String> {
+    match f {
+        Fact::Kill { killer, victim, .. } => Keyed::new(killer.clone(), victim.clone()),
+        _ => Keyed::new(String::new(), String::new()),
+    }
+}
+
+thread_local! {
+    /// The rampage window's clock: fold's `Retain` stamps records with a
+    /// wall clock by default, but the game already has a clock — the sim's
+    /// now_ms, fed to `tick`. Ticks publish it here (thread-local: the
+    /// ingest thread is the single writer; tests each own their thread) so
+    /// the window is deterministic under test and consistent with facts.
+    static SIM_CLOCK: Cell<u64> = const { Cell::new(0) };
+}
+fn sim_clock() -> u64 {
+    SIM_CLOCK.with(Cell::get)
+}
 
 type KeyFn = fn(&Fact) -> String;
 type StepFn = fn(&mut i64, &Fact, isize);
+type PredFn = fn(&Fact) -> bool;
+type ClockFn = fn() -> u64;
 type Branch = KeyBy<KeyFn, Aggregate<String, Fact, i64, StepFn, terminal::Table<String, i64>>, String, Fact>;
-type Pipeline = (terminal::Count, terminal::Bag<Fact>, Branch, Branch, Branch, Branch);
+/// Kill feed: Filter(Kill) → ScoreBy(event_id) → Ranked. The feed is a
+/// maintained ordered index; gamestate() reads `top(KILL_FEED_LEN)` instead
+/// of rescanning and resorting the whole bag per broadcast.
+type FeedBranch = Filter<Fact, PredFn, ScoreBy<fn(&Fact) -> u64, terminal::Ranked<u64, Fact>, u64, Fact>>;
+/// Rampage: Filter(Kill) → Retain(30s sliding window) → per-killer count.
+/// Retain retracts each kill once it ages past the horizon, so the table
+/// always reads "kills in the last 30s" with no rescan.
+type RampageBranch = Filter<Fact, PredFn, Retain<Fact, Branch, ClockFn>>;
+/// Match analytics: Filter(Damage) → (Histogram over amount, Stats moments).
+type DamageBranch = Filter<
+    Fact,
+    PredFn,
+    (
+        ScoreBy<fn(&Fact) -> i64, terminal::Histogram<i64, Fact, i64, fn(&i64) -> i64>, i64, Fact>,
+        terminal::Stats<Fact, fn(&Fact) -> f64>,
+    ),
+>;
+/// Nemesis raw relation: Filter(Kill) → Multimap<killer slot, victim slot>
+/// ("who has this slot ever killed", set-semantic).
+type NemesisBranch =
+    Filter<Fact, PredFn, Map<fn(&Fact) -> Keyed<String, String>, terminal::Multimap<String, String>, Fact, Keyed<String, String>>>;
+type Pipeline = (
+    terminal::Count,
+    terminal::Bag<Fact>,
+    Branch,
+    Branch,
+    Branch,
+    Branch,
+    FeedBranch,
+    RampageBranch,
+    DamageBranch,
+    NemesisBranch,
+);
 
 fn branch(agg_name: &str, table_name: &str, key: KeyFn, step: StepFn) -> Branch {
     KeyBy::new(key, Aggregate::new(agg_name, step, terminal::Table::new(table_name)))
@@ -75,7 +150,46 @@ fn pipeline() -> Pipeline {
         branch("agg_deaths", "deaths", key_victim_kill, step_count_kill),
         branch("agg_damage", "damage_dealt", key_shooter_damage, step_sum_damage),
         branch("agg_parts", "parts_lost", key_victim_part, step_count_part),
+        Filter::new(
+            is_kill as PredFn,
+            ScoreBy::new(score_event_id as fn(&Fact) -> u64, terminal::Ranked::new("kill_feed")),
+        ),
+        Filter::new(
+            is_kill as PredFn,
+            Retain::with_clock(
+                "rampage_window",
+                Duration::from_millis(RAMPAGE_WINDOW_MS),
+                sim_clock as ClockFn,
+                branch("agg_rampage", "rampage", key_killer, step_count_kill),
+            ),
+        ),
+        Filter::new(
+            is_damage as PredFn,
+            (
+                ScoreBy::new(
+                    score_damage_amount as fn(&Fact) -> i64,
+                    terminal::Histogram::new("damage_hist", bucket_identity as fn(&i64) -> i64),
+                ),
+                terminal::Stats::new("damage_stats", damage_amount_f64 as fn(&Fact) -> f64),
+            ),
+        ),
+        Filter::new(
+            is_kill as PredFn,
+            Map::new(kill_pair as fn(&Fact) -> Keyed<String, String>, terminal::Multimap::new("kills_by_killer")),
+        ),
     )
+}
+
+/// The career profile store: a durable KeyedStream keyed by pilot NAME,
+/// updated incrementally as facts apply (the engine resolves slot→name with
+/// the live NameBound binding). Lives in its own sibling keyspace dir.
+type CareerStore = KeyedStream<String, CareerProfile, terminal::Table<String, CareerProfile>>;
+
+/// "<db>.suffix" — a sibling on-disk keyspace derived from the main db path.
+fn sibling(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut s = db_path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
 // ---- engine -----------------------------------------------------------------
@@ -98,9 +212,15 @@ pub enum Outbound {
 pub struct Engine {
     st: Stream<Fact, Pipeline>,
     sensor: Sensor,
+    career: CareerStore,
+    /// Live slot → pilot name binding (mirror of the latest NameBound per
+    /// slot), so career upserts never re-walk the log.
+    slot_names: BTreeMap<String, String>,
     world: World,
     players: Vec<Player>,
     next_event_id: u64,
+    /// Last sim time we forced a Retain expiry with an empty write tx.
+    last_expiry_ms: u64,
 }
 
 /// Pragmatic name hygiene: trim, collapse internal whitespace, strip
@@ -134,15 +254,80 @@ impl Engine {
     fn with_world(db_path: &Path, world: World) -> Engine {
         let st = Stream::new(db_path, pipeline());
         let next_event_id = st.rtx(|(total, ..)| total.get()) as u64 + 1_000_000;
-        // The sensor index is in-memory only; re-seed it from the durable
-        // fact log so a restarted server can still answer about the past.
-        let mut sensor = Sensor::new();
-        st.rtx(|(_, bag, ..)| {
-            for (fact, _) in bag.iter() {
-                sensor.observe(&fact);
+        // Both side stores are durable: the sensor index reopens with its
+        // vectors intact (no re-embedding), the career store with its rows.
+        let sensor = Sensor::new(&sibling(db_path, ".sensor"));
+        let career = KeyedStream::new(sibling(db_path, ".career"), terminal::Table::new("career_rows"));
+        Engine {
+            st,
+            sensor,
+            career,
+            slot_names: BTreeMap::new(),
+            world,
+            players: Vec::new(),
+            next_event_id,
+            last_expiry_ms: 0,
+        }
+    }
+
+    /// Apply a batch of freshly minted facts everywhere at once: the main
+    /// fold stream, the sensor index, and the career profile store.
+    fn record(&mut self, facts: &[Fact]) {
+        if facts.is_empty() {
+            return;
+        }
+        self.st.wtx(|tx| {
+            for f in facts {
+                tx.insert(f);
             }
         });
-        Engine { st, sensor, world, players: Vec::new(), next_event_id }
+        for f in facts {
+            self.sensor.observe(f);
+        }
+        let slot_names = &mut self.slot_names;
+        self.career.wtx(|tx| {
+            type Tx<'a, 'g, 'tx> =
+                fold::stream::KeyedTx<'a, 'g, 'tx, String, CareerProfile, terminal::Table<String, CareerProfile>>;
+            fn bump(tx: &mut Tx<'_, '_, '_>, name: &str, f: impl FnOnce(&mut CareerProfile)) {
+                let key = name.to_string();
+                let mut p = tx.get(&key).unwrap_or_default();
+                f(&mut p);
+                tx.upsert(&key, &p);
+            }
+            for fact in facts {
+                match fact {
+                    Fact::NameBound { player, name, .. } => {
+                        slot_names.insert(player.clone(), name.clone());
+                        bump(tx, name, |_| {}); // ensure the row exists
+                    }
+                    Fact::Kill { killer, victim, .. } => {
+                        let killer_name = slot_names.get(killer).cloned();
+                        if let Some(n) = &killer_name {
+                            bump(tx, n, |p| p.kills += 1);
+                        }
+                        if let Some(n) = slot_names.get(victim).cloned() {
+                            bump(tx, &n, |p| {
+                                p.deaths += 1;
+                                if let Some(k) = &killer_name {
+                                    *p.killed_by.entry(k.clone()).or_default() += 1;
+                                }
+                            });
+                        }
+                    }
+                    Fact::Damage { shooter, amount, .. } => {
+                        if let Some(n) = slot_names.get(shooter).cloned() {
+                            bump(tx, &n, |p| p.damage_dealt += amount);
+                        }
+                    }
+                    Fact::PartDestroyed { victim, .. } => {
+                        if let Some(n) = slot_names.get(victim).cloned() {
+                            bump(tx, &n, |p| p.parts_lost += 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
     }
 
     fn fact_id(&mut self) -> u64 {
@@ -169,7 +354,8 @@ impl Engine {
                 WireCmd::Respawn { body } => self.respawn(conn_id, body),
                 WireCmd::Salvage { part_id, target } => self.salvage(conn_id, part_id, &target),
                 WireCmd::Sensor { query } => {
-                    vec![Outbound::To(conn_id, ServerMsg::Sensor { results: self.sensor.query(&query) })]
+                    let degraded = self.sensor_degraded(conn_id);
+                    vec![Outbound::To(conn_id, ServerMsg::Sensor { results: self.sensor.query(&query, degraded) })]
                 }
             },
             Cmd::Disconnect { conn_id } => self.disconnect(conn_id),
@@ -178,6 +364,7 @@ impl Engine {
                 let json = match q {
                     Query::Career => serde_json::to_string(&self.career()).unwrap(),
                     Query::Replay { limit } => serde_json::to_string(&self.replay(limit)).unwrap(),
+                    Query::Analytics => serde_json::to_string(&self.analytics()).unwrap(),
                 };
                 let _ = reply.send(json); // requester may have timed out; fine
                 vec![]
@@ -185,15 +372,62 @@ impl Engine {
         }
     }
 
-    /// All-time career stats keyed by pilot NAME, not slot. One walk of the
-    /// durable bag per call: NameBound facts partition the log into
-    /// slot→name time ranges; every combat fact is attributed to whichever
-    /// name held the slot at that point. Facts predating any binding for a
-    /// slot are skipped. Nothing is cached — the log is the queryable truth.
+    /// Is `conn_id`'s mech flying blind — built with a head vessel that has
+    /// since been shot off? (Mechs built headless were never sensor-capable
+    /// in the first place and are not degraded.)
+    fn sensor_degraded(&self, conn_id: u64) -> bool {
+        self.player_by_conn(conn_id)
+            .and_then(|p| self.world.mech(&p.player_id))
+            .is_some_and(|m| m.spec.vessel_hp.contains_key("head") && !m.vessel_hp.contains_key("head"))
+    }
+
+    /// All-time career stats keyed by pilot NAME, read straight off the
+    /// durable KeyedStream profile store — no log walk. Rows are updated
+    /// incrementally as facts apply; `career_walk` remains as the test
+    /// oracle proving both agree.
     pub fn career(&self) -> Vec<CareerRow> {
+        let mut out: Vec<CareerRow> = self.career.rtx(|rows| {
+            rows.iter()
+                .map(|(name, p): (String, CareerProfile)| CareerRow {
+                    name,
+                    kills: p.kills,
+                    deaths: p.deaths,
+                    damage_dealt: p.damage_dealt,
+                    parts_lost: p.parts_lost,
+                    nemesis: p
+                        .killed_by
+                        .iter()
+                        .max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0)))
+                        .map(|(k, _)| k.clone()),
+                })
+                .collect()
+        });
+        out.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.name.cmp(&b.name)));
+        out
+    }
+
+    /// Damage-per-shot distribution from the Histogram + Stats sinks.
+    pub fn analytics(&self) -> AnalyticsView {
+        self.st.rtx(|(_, _, _, _, _, _, _, _, (hist, stats), _)| AnalyticsView {
+            shots: stats.count(),
+            mean: stats.mean(),
+            stddev: stats.stddev(),
+            p50: hist.quantile(0.5),
+            p90: hist.quantile(0.9),
+            p99: hist.quantile(0.99),
+        })
+    }
+
+    /// The old read-time walk of the durable bag: NameBound facts partition
+    /// the log into slot→name time ranges; every combat fact is attributed
+    /// to whichever name held the slot at that point. Kept as the oracle
+    /// the incremental KeyedStream career is tested against.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn career_walk(&self) -> Vec<CareerRow> {
         let facts = self.replay(None);
         let mut bound: BTreeMap<String, String> = BTreeMap::new(); // slot -> name
         let mut rows: BTreeMap<String, CareerRow> = BTreeMap::new();
+        let mut killed_by: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
         for f in &facts {
             match f {
                 Fact::NameBound { player, name, .. } => {
@@ -201,11 +435,15 @@ impl Engine {
                     rows.entry(name.clone()).or_insert_with(|| CareerRow { name: name.clone(), ..Default::default() });
                 }
                 Fact::Kill { killer, victim, .. } => {
-                    if let Some(n) = bound.get(killer).cloned() {
+                    let killer_name = bound.get(killer).cloned();
+                    if let Some(n) = killer_name.clone() {
                         rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).kills += 1;
                     }
                     if let Some(n) = bound.get(victim).cloned() {
-                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n, ..Default::default() }).deaths += 1;
+                        rows.entry(n.clone()).or_insert_with(|| CareerRow { name: n.clone(), ..Default::default() }).deaths += 1;
+                        if let Some(k) = killer_name {
+                            *killed_by.entry(n).or_default().entry(k).or_default() += 1;
+                        }
                     }
                 }
                 Fact::Damage { shooter, amount, .. } => {
@@ -222,6 +460,11 @@ impl Engine {
             }
         }
         let mut out: Vec<CareerRow> = rows.into_values().collect();
+        for row in &mut out {
+            row.nemesis = killed_by.get(&row.name).and_then(|kb| {
+                kb.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(k, _)| k.clone())
+            });
+        }
         out.sort_by(|a, b| b.kills.cmp(&a.kills).then_with(|| a.name.cmp(&b.name)));
         out
     }
@@ -266,12 +509,7 @@ impl Engine {
         self.players.push(Player { conn_id, player_id: slot.clone(), name: name.clone(), body });
         let bind = Fact::NameBound { event_id: self.fact_id(), player: slot.clone(), name, at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: slot.clone(), at_ms: self.world.now_ms };
-        self.st.wtx(|tx| {
-            tx.insert(&bind);
-            tx.insert(&fact);
-        });
-        self.sensor.observe(&bind);
-        self.sensor.observe(&fact);
+        self.record(&[bind.clone(), fact.clone()]);
         vec![
             Outbound::To(conn_id, ServerMsg::Welcome { player_id: slot }),
             Outbound::To(conn_id, self.terrain_msg()),
@@ -298,12 +536,7 @@ impl Engine {
         self.world.spawn_mech(&p.player_id, &p.name, spec, x, z, yaw);
         let bind = Fact::NameBound { event_id: self.fact_id(), player: p.player_id.clone(), name: p.name.clone(), at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: p.player_id.clone(), at_ms: self.world.now_ms };
-        self.st.wtx(|tx| {
-            tx.insert(&bind);
-            tx.insert(&fact);
-        });
-        self.sensor.observe(&bind);
-        self.sensor.observe(&fact);
+        self.record(&[bind.clone(), fact.clone()]);
         vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![bind, fact] })]
     }
 
@@ -317,8 +550,7 @@ impl Engine {
                 if let Fact::Salvaged { event_id, .. } = &mut fact {
                     *event_id = id;
                 }
-                self.st.wtx(|tx| tx.insert(&fact));
-        self.sensor.observe(&fact);
+                self.record(std::slice::from_ref(&fact));
                 vec![
                     Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
                     Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
@@ -335,8 +567,7 @@ impl Engine {
         let p = self.players.remove(idx);
         self.world.remove_mech(&p.player_id);
         let fact = Fact::Despawn { event_id: self.fact_id(), player: p.player_id, at_ms: self.world.now_ms };
-        self.st.wtx(|tx| tx.insert(&fact));
-        self.sensor.observe(&fact);
+        self.record(std::slice::from_ref(&fact));
         vec![
             Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }),
             Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())),
@@ -360,17 +591,37 @@ impl Engine {
                 | Fact::NameBound { event_id, .. } => *event_id = id,
             }
         }
+        // Advance the rampage window's clock BEFORE any write: Retain
+        // expires aged-out kills at commit time using this value.
+        SIM_CLOCK.with(|c| c.set(now_ms));
         let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
         if !facts.is_empty() {
-            self.st.wtx(|tx| {
-                for f in &facts {
-                    tx.insert(f);
-                }
-            });
+            self.last_expiry_ms = now_ms;
+            self.record(&facts);
+            // targeted obituaries: who got you, and for the Nth time
             for f in &facts {
-                self.sensor.observe(f);
+                if let Fact::Kill { killer, victim, .. } = f {
+                    let Some(by_name) = self.slot_names.get(killer).cloned() else { continue };
+                    let Some(victim_name) = self.slot_names.get(victim) else { continue };
+                    let Some(conn) = self.players.iter().find(|p| &p.player_id == victim).map(|p| p.conn_id) else {
+                        continue;
+                    };
+                    let times = self
+                        .career
+                        .get(victim_name)
+                        .and_then(|p| p.killed_by.get(&by_name).copied())
+                        .unwrap_or(1);
+                    out.push(Outbound::To(conn, ServerMsg::Obituary { by_name, times }));
+                }
             }
             out.push(Outbound::Broadcast(ServerMsg::Event { facts }));
+            out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
+        } else if now_ms.saturating_sub(self.last_expiry_ms) >= 1000 {
+            // Retain's expiry only advances on writes; on quiet stretches an
+            // occasional empty transaction ticks the window forward so
+            // rampage counts decay even when nothing is happening.
+            self.last_expiry_ms = now_ms;
+            self.st.wtx(|_| {});
             out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
         }
         out
@@ -439,22 +690,21 @@ impl Engine {
     }
 
     pub fn gamestate(&self) -> GameStateView {
-        let (kills, deaths, damage, parts, kill_feed) =
-            self.st.rtx(|(_, bag, kills, deaths, damage, parts)| {
+        let (kills, deaths, damage, parts, kill_feed, rampage) =
+            self.st.rtx(|(_, _, kills, deaths, damage, parts, feed, rampage, _, _)| {
                 let to_map = |t: Vec<(String, i64)>| -> BTreeMap<String, i64> { t.into_iter().collect() };
-                let mut feed: Vec<Fact> = bag
-                    .iter()
-                    .map(|(f, _)| f)
-                    .filter(|f| matches!(f, Fact::Kill { .. }))
-                    .collect();
-                feed.sort_by_key(|f| std::cmp::Reverse(f.event_id()));
-                feed.truncate(KILL_FEED_LEN);
+                // maintained ordered index: read the top 8, no bag rescan
+                let feed: Vec<Fact> = feed.top(KILL_FEED_LEN).into_iter().map(|s| s.val).collect();
+                let mut windows: Vec<(String, i64)> =
+                    rampage.iter().filter(|(_, c): &(String, i64)| *c > 0).collect();
+                windows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 (
                     to_map(kills.iter().collect()),
                     to_map(deaths.iter().collect()),
                     to_map(damage.iter().collect()),
                     to_map(parts.iter().collect()),
                     feed,
+                    windows,
                 )
             });
         let get = |m: &BTreeMap<String, i64>, id: &str| m.get(id).copied().unwrap_or(0);
@@ -471,6 +721,7 @@ impl Engine {
                 })
                 .collect(),
             kill_feed,
+            rampage,
         }
     }
 }
@@ -483,6 +734,8 @@ mod tests {
     fn test_db(name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(format!("papermech-test-{name}.db"));
         let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::remove_dir_all(sibling(&path, ".sensor"));
+        let _ = std::fs::remove_dir_all(sibling(&path, ".career"));
         path
     }
 
@@ -746,6 +999,159 @@ mod tests {
             .last()
             .unwrap();
         assert_eq!(last, "alice");
+    }
+
+    #[test]
+    fn kill_feed_is_maintained_newest_first_and_capped() {
+        let mut e = fresh("feed");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        let now = fire_until_kills(&mut e, 1, 0);
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Respawn { body: body("biped", &["cannon"], &[]) } });
+        fire_until_kills(&mut e, 2, now);
+        let feed = e.gamestate().kill_feed;
+        assert_eq!(feed.len(), 2);
+        assert!(feed.len() <= KILL_FEED_LEN);
+        assert!(
+            feed.windows(2).all(|w| w[0].event_id() > w[1].event_id()),
+            "kill feed must be newest-first: {feed:?}"
+        );
+        assert!(feed.iter().all(|f| matches!(f, Fact::Kill { .. })));
+    }
+
+    #[test]
+    fn rampage_window_counts_then_expires() {
+        let mut e = fresh("rampage");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        let now = fire_until_kills(&mut e, 1, 0);
+        let gs = e.gamestate();
+        assert_eq!(gs.rampage, vec![("p1".to_string(), 1)], "kill must enter the 30s window: {gs:?}");
+        // stop firing; let the window age out on quiet ticks (expiry runs on
+        // the occasional empty write transaction the tick wires in)
+        e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 9999, input: InputState::default() } });
+        let mut t = now;
+        for _ in 0..40 {
+            t += 1100;
+            e.apply(Cmd::Tick { now_ms: t });
+        }
+        assert!(t > now + RAMPAGE_WINDOW_MS);
+        let gs = e.gamestate();
+        assert!(gs.rampage.is_empty(), "window must decay after {RAMPAGE_WINDOW_MS}ms: {gs:?}");
+    }
+
+    #[test]
+    fn analytics_reports_damage_distribution() {
+        let mut e = fresh("analytics");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        fire_until_kills(&mut e, 1, 0);
+        let a = e.analytics();
+        assert!(a.shots > 0);
+        let mean = a.mean.expect("mean after damage");
+        assert!(mean > 0.0);
+        assert!(a.stddev.is_some());
+        let (p50, p90, p99) = (a.p50.unwrap(), a.p90.unwrap(), a.p99.unwrap());
+        assert!(p50 <= p90 && p90 <= p99, "quantiles must be monotone: {a:?}");
+        assert!(p50 > 0);
+    }
+
+    #[test]
+    fn nemesis_and_obituary_track_killed_by_counts() {
+        let mut e = fresh("nemesis");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        let now = fire_until_kills(&mut e, 1, 0);
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Respawn { body: body("biped", &["cannon"], &[]) } });
+        let (_, obits) = fire_until_kills_collecting(&mut e, 2, now);
+        // bob's nemesis is alice, by name
+        let career = e.career();
+        let bob = career.iter().find(|r| r.name == "bob").unwrap();
+        assert_eq!(bob.nemesis.as_deref(), Some("alice"), "{career:?}");
+        assert!(career.iter().find(|r| r.name == "alice").unwrap().nemesis.is_none());
+        // the second kill's obituary is targeted at bob and counts to 2
+        let last = obits.last().expect("obituary sent on kill");
+        assert!(matches!(last, Outbound::To(2, ServerMsg::Obituary { by_name, times })
+            if by_name == "alice" && *times == 2), "{last:?}");
+        // the raw killer→victim relation is materialized in the Multimap
+        e.st.rtx(|(.., kills_by)| {
+            assert_eq!(kills_by.get(&"p1".to_string()), vec!["p2".to_string()]);
+        });
+    }
+
+    /// Like fire_until_kills but returns any Obituary outbounds seen.
+    fn fire_until_kills_collecting(e: &mut Engine, want: i64, mut now: u64) -> (u64, Vec<Outbound>) {
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        let mut obits = Vec::new();
+        for _ in 0..80u64 {
+            e.apply(Cmd::Wire {
+                conn_id: e.players.iter().find(|p| p.player_id == "p1").unwrap().conn_id,
+                cmd: WireCmd::Input { seq: now, input: aim },
+            });
+            now += 1300;
+            let out = e.apply(Cmd::Tick { now_ms: now });
+            obits.extend(out.into_iter().filter(|o| matches!(o, Outbound::To(_, ServerMsg::Obituary { .. }))));
+            if e.replay(None).iter().filter(|f| matches!(f, Fact::Kill { .. })).count() as i64 >= want {
+                return (now, obits);
+            }
+        }
+        panic!("no kill happened: {:?}", e.gamestate());
+    }
+
+    #[test]
+    fn keyed_stream_career_matches_walk_oracle_across_slot_reuse() {
+        let mut e = fresh("career-oracle");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        let now = fire_until_kills(&mut e, 1, 0);
+        // alice leaves; carol reuses slot p1, then kills bob again
+        e.apply(Cmd::Disconnect { conn_id: 1 });
+        let out = join(&mut e, 3, "carol");
+        assert_eq!(welcome_id(&out).unwrap(), "p1");
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Respawn { body: body("biped", &["cannon"], &[]) } });
+        fire_until_kills(&mut e, 2, now);
+        let incremental = e.career();
+        let walk = e.career_walk();
+        assert!(!incremental.is_empty());
+        assert_eq!(
+            format!("{incremental:?}"),
+            format!("{walk:?}"),
+            "KeyedStream career must equal the log-walk oracle"
+        );
+        // and it survives reopening the durable store
+        let path = test_db_path_of("career-oracle");
+        drop(e);
+        let e = Engine::with_obstacles(&path, vec![]);
+        assert_eq!(format!("{:?}", e.career()), format!("{walk:?}"));
+    }
+
+    fn test_db_path_of(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("papermech-test-{name}.db"))
+    }
+
+    #[test]
+    fn blinded_mech_gets_degraded_sensor() {
+        let mut e = fresh("blinded");
+        // a body with a head vessel
+        let mut b = body("biped", &["cannon"], &[]);
+        b["vessels"]["head"] = serde_json::json!({});
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Join { name: "alice".into(), body: b } });
+        assert_eq!(welcome_id(&out).unwrap(), "p1");
+        join(&mut e, 2, "bob");
+        // intact head: full sensor suite
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Sensor { query: "who deployed".into() } });
+        let Outbound::To(1, ServerMsg::Sensor { results }) = &out[0] else { panic!("{out:?}") };
+        assert!(!results.iter().any(|h| h.line == crate::sensor::DEGRADED_LINE));
+        // head shot off: degraded
+        e.world.strip_vessel("p1", "head");
+        let out = e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Sensor { query: "who deployed".into() } });
+        let Outbound::To(1, ServerMsg::Sensor { results }) = &out[0] else { panic!("{out:?}") };
+        assert_eq!(results[0].line, crate::sensor::DEGRADED_LINE);
+        assert!(results.len() <= 3, "degraded sensor must cap results: {results:?}");
+        // headless-by-design bob is not degraded
+        let out = e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Sensor { query: "who deployed".into() } });
+        let Outbound::To(2, ServerMsg::Sensor { results }) = &out[0] else { panic!("{out:?}") };
+        assert!(!results.iter().any(|h| h.line == crate::sensor::DEGRADED_LINE));
     }
 
     #[test]
