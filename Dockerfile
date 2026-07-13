@@ -9,12 +9,14 @@ RUN npm run build
 
 # Stage 2 — server (bogkit crates come in as pinned git deps)
 FROM rust:1-slim AS server
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY server ./server
 RUN cd server && cargo build --release
 
 # Stage 3 — runtime
 FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=server /app/server/target/release/papermech-server /app/
 COPY --from=client /app/client/dist /app/dist
