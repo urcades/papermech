@@ -35,6 +35,20 @@ describe("mesh compiler", () => {
     }
   });
 
+  test("shield generator and fuel tank get their own assemblies", () => {
+    const body = buildMech({
+      chassis: "biped", weapons: ["mg", null], armor: {}, modules: 0,
+      shieldGen: true, fuelTank: true,
+    });
+    const group = compileMesh(body, "biped", 0xff8844);
+    const gen = group.getObjectByName("shield-gen");
+    const tank = group.getObjectByName("fuel-tank");
+    expect(gen).toBeDefined();
+    expect(tank).toBeDefined();
+    expect(gen!.children.length).toBeGreaterThan(2); // fin array + glow tip
+    expect(tank!.getObjectByName("hazard-band")).toBeDefined();
+  });
+
   test("unknown vessel names do not throw", () => {
     const body = buildMech({ chassis: "tracked", weapons: [null, null], armor: {} , modules: 0 });
     (body.vessels as Record<string, object>)["antenna-x"] = {};

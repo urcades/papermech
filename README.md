@@ -112,6 +112,40 @@ severable paperdoll vessels with real consequences:
 - **pack** (100 HP): the thrusters. Destroy it and the mech cannot fly at
   all (jumping still works — legs are legs). The wreckage drops a battery.
 
+## Body-depth subsystems
+
+Two optional pack-mounted vessels (garage toggles, max 1 each) plus a pilot
+in every core:
+
+- **shield generator** (250 pt, vessel `shield-gen`, 80 HP, ported off
+  `pack.left`): grants a Halo-style **overshield** — a 100-point pool that
+  absorbs ALL incoming damage before hull (partial absorbs pass the leftover
+  through). It regenerates at 20/s, but only after 4 s without taking any
+  damage. Destroy the generator vessel and the pool vanishes instantly (the
+  wreckage drops a battery). Aegis still trumps: while the bubble is up,
+  nothing lands and the overshield doesn't tick. HUD shows a blue-white OS
+  bar above EN; remote mechs shimmer faintly while their pool is above 30%.
+- **fuel tank** (150 pt, vessel `fuel-tank`, 120 HP, ported off `pack.top` —
+  paperdoll's derived layout collides `pack.bottom` with `arm-l`, so the
+  tank rides topside): while alive it feeds the jets, cutting jet drain to
+  ×0.6. Below half HP it **leaks**: the battery bleeds 4/s and the client
+  drips dark-green fuel. Any further damage to a leaking tank **detonates**
+  it — the tank is destroyed (normal `PartDestroyed` flow) and deterministic
+  bonus damage hits your own core (60) and pack (30), credited to the
+  shooter. The tank drops nothing; it exploded.
+- **pilot** (free, mandatory): every core contains a crew element **with an
+  embedded paperdoll body** (`ContainedElement.body`) — a `pilot` vessel
+  ported to a `life-support` vessel, a complete parseDocument-valid body
+  nested inside the mech's. The papermold `crewed` profile uses
+  **`ConformsToDemand` (recursive conformance)**: the core must contain a
+  crew element whose embedded body conforms, in its own right, to the
+  `viable-pilot` profile. The server rejects uncrewed bodies. On death, the
+  report notes the pilot's fate: a final blow of 80+ in one hit reads
+  "pilot lost"; anything softer, "pilot ejected".
+
+Both subsystems are soft targets: like head and pack they cannot carry
+armor plates.
+
 ## Weapons
 
 | | class | behavior |
@@ -186,8 +220,8 @@ captioned from its patch. Change itself, shown to the player as data.
 ## Tests
 
 ```sh
-cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
-npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
+cd server && cargo test    # 80 tests: parts, sim, engine + fold views, terrain, subsystems
+npm test                   # 62 tests: garage builds, profiles, patches, mesh, terrain, crew
 cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
 npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
 cd server && cargo test    # 60 tests: parts, sim, engine + fold views, sensor

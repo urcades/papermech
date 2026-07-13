@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, ENERGY_BASE, ENERGY_CAP, ENERGY_PER_MODULE, HEAD_HP, PACK_HP, POWER_MODULE_COST, WEAPON_VESSEL_HP};
+use crate::model::{ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_COST, ARMOR_PLATE_HP, BUDGET, CORE_HP, ENERGY_BASE, ENERGY_CAP, ENERGY_PER_MODULE, FUEL_TANK_COST, FUEL_TANK_HP, HEAD_HP, PACK_HP, POWER_MODULE_COST, SHIELD_GEN_COST, SHIELD_GEN_HP, WEAPON_VESSEL_HP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chassis {
@@ -238,6 +238,27 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
         return Err("body has no locomotion vessels".to_string());
     };
 
+    // every mech is crewed: the core must contain a crew element whose
+    // EMBEDDED BODY (paperdoll ContainedElement.body) carries a pilot vessel.
+    // Free of charge — a pilot is not equipment.
+    let crewed = vessels
+        .get("core")
+        .and_then(|c| c.get("contains"))
+        .and_then(|c| c.as_array())
+        .is_some_and(|els| {
+            els.iter().any(|el| {
+                el.get("kind").and_then(|k| k.as_str()) == Some("crew")
+                    && el
+                        .get("body")
+                        .and_then(|b| b.get("vessels"))
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|v| v.contains_key("pilot"))
+            })
+        });
+    if !crewed {
+        return Err("core carries no crew element with an embedded pilot body".to_string());
+    }
+
     let mut vessel_hp: BTreeMap<String, i64> = BTreeMap::new();
     let mut weapons: [Option<WeaponKind>; 2] = [None, None];
     let mut armor_map: BTreeMap<String, u32> = BTreeMap::new();
@@ -257,6 +278,12 @@ pub fn derive_spec(body: &serde_json::Value) -> Result<MechSpec, String> {
             HEAD_HP
         } else if name == "pack" {
             PACK_HP
+        } else if name == "shield-gen" {
+            cost += SHIELD_GEN_COST;
+            SHIELD_GEN_HP
+        } else if name == "fuel-tank" {
+            cost += FUEL_TANK_COST;
+            FUEL_TANK_HP
         } else if chassis.leg_vessels().contains(&name.as_str()) {
             chassis.leg_hp()
         } else {
@@ -324,6 +351,21 @@ pub mod tests {
     use super::*;
     use serde_json::json;
 
+    /// The standard crew element: a pilot with an embedded life-support
+    /// body — mirrors the client's buildMech exactly.
+    pub fn crew_element() -> serde_json::Value {
+        json!({
+            "kind": "crew", "type": "pilot", "id": "pilot",
+            "body": {
+                "root": "pilot",
+                "vessels": {
+                    "pilot": {"ports": {"bottom": {"vessel": "life-support", "side": "top"}}},
+                    "life-support": {"ports": {"top": {"vessel": "pilot", "side": "bottom"}}}
+                }
+            }
+        })
+    }
+
     pub fn body(chassis: &str, weapons: &[&str], armor: &[(&str, usize)]) -> serde_json::Value {
         let mut vessels = serde_json::Map::new();
         let mut core_ports = serde_json::Map::new();
@@ -352,7 +394,9 @@ pub mod tests {
                 "contains": [{"kind":"weapon","type": w, "id": format!("{arm}-{w}")}]
             }));
         }
-        vessels.insert("core".to_string(), json!({"ports": core_ports, "contains": armor_of("core")}));
+        let mut core_contains = armor_of("core");
+        core_contains.push(crew_element());
+        vessels.insert("core".to_string(), json!({"ports": core_ports, "contains": core_contains}));
         json!({"root": "core", "vessels": vessels})
     }
 
@@ -465,6 +509,47 @@ pub mod tests {
         // tracked
         assert_eq!(Chassis::Tracked.speed(&alive_all(&["treads"])), 7.0);
         assert_eq!(Chassis::Tracked.speed(&alive_all(&[])), 0.0);
+    }
+
+    #[test]
+    fn shield_gen_and_fuel_tank_get_hp_and_cost() {
+        let mut b = body("biped", &["mg"], &[]);
+        b["vessels"]["pack"] = json!({"ports": {
+            "left": {"vessel": "shield-gen", "side": "right"},
+            "top": {"vessel": "fuel-tank", "side": "bottom"}
+        }});
+        b["vessels"]["shield-gen"] = json!({"ports": {"right": {"vessel": "pack", "side": "left"}}});
+        b["vessels"]["fuel-tank"] = json!({"ports": {"bottom": {"vessel": "pack", "side": "top"}}});
+        let spec = derive_spec(&b).unwrap();
+        assert_eq!(spec.vessel_hp["shield-gen"], 80);
+        assert_eq!(spec.vessel_hp["fuel-tank"], 120);
+        // biped 300 + mg 150 + shield-gen 250 + fuel-tank 150 = 850
+        assert_eq!(spec.cost, 850);
+        // both together with heavier gear can bust the budget
+        let mut over = body("biped", &["laser", "rocket"], &[]);
+        over["vessels"]["shield-gen"] = json!({});
+        assert!(derive_spec(&over).is_err(), "300+350+300+250 = 1200 > 1000");
+    }
+
+    #[test]
+    fn uncrewed_bodies_are_rejected() {
+        // strip the crew element out of an otherwise legal body
+        let mut b = body("biped", &["mg"], &[]);
+        let contains = b["vessels"]["core"]["contains"].as_array().unwrap().clone();
+        let stripped: Vec<serde_json::Value> = contains
+            .into_iter()
+            .filter(|el| el.get("kind").and_then(|k| k.as_str()) != Some("crew"))
+            .collect();
+        b["vessels"]["core"]["contains"] = json!(stripped);
+        let err = derive_spec(&b).unwrap_err();
+        assert!(err.contains("crew"), "{err}");
+        // a crew element WITHOUT an embedded pilot body is not enough
+        let mut b2 = body("biped", &["mg"], &[]);
+        b2["vessels"]["core"]["contains"] = json!([{"kind": "crew", "type": "pilot", "id": "pilot"}]);
+        assert!(derive_spec(&b2).is_err());
+        // and the pilot rides for free: crew adds no cost
+        let spec = derive_spec(&body("biped", &[], &[])).unwrap();
+        assert_eq!(spec.cost, 300);
     }
 
     #[test]

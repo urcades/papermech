@@ -3,8 +3,8 @@ import { applyPatch, canonicalizeBody, invertPatch } from "paperfold";
 import type { Body } from "paperdoll";
 
 import { MechMirror, factToPatch } from "./damage";
-import { buildCost, buildMech, validateBody, type ChassisKind, type GarageConfig } from "./mech";
-import { isAlive, isArmed, isDeployable, isFlightCapable, isMobile, isSensing, statusLines } from "./profiles";
+import { buildCost, buildMech, pilotBody, validateBody, type ChassisKind, type GarageConfig } from "./mech";
+import { isAlive, isArmed, isCrewed, isDeployable, isFlightCapable, isMobile, isSensing, statusLines } from "./profiles";
 import { decodeServerMsg, encodeInput, encodeJoin, encodeRespawn } from "./protocol";
 import type { Fact } from "./protocol";
 
@@ -113,6 +113,79 @@ describe("head and pack dismemberment", () => {
     m.applyFact(partDestroyed("pack"));
     expect(isFlightCapable(m.body)).toBe(false);
     expect(statusLines(m.body, "quad")).toContain("THRUSTERS DESTROYED");
+  });
+});
+
+describe("pilot: the embedded body showcase", () => {
+  test("every build carries a crew element with a parseDocument-valid embedded body", () => {
+    for (const c of ["biped", "quad", "tracked"] as ChassisKind[]) {
+      const body = buildMech(cfg(c));
+      expect(validateBody(body)).toEqual([]);
+      const crew = (body.vessels["core"].contains ?? []).find((e) => e.kind === "crew");
+      expect(crew).toBeDefined();
+      expect(crew!.body).toBeDefined();
+      // the embedded body is a lawful paperdoll document in its own right
+      expect(validateBody(crew!.body!)).toEqual([]);
+      expect(Object.keys(crew!.body!.vessels).sort()).toEqual(["life-support", "pilot"]);
+    }
+    expect(validateBody(pilotBody())).toEqual([]);
+  });
+
+  test("crewed profile recurses into the embedded body and flips when crew is removed", () => {
+    const body = buildMech(cfg("biped"));
+    expect(isCrewed(body)).toBe(true);
+    // rip the pilot out: recursive conformance fails
+    const uncrewed = structuredClone(body);
+    uncrewed.vessels["core"] = {
+      ...uncrewed.vessels["core"],
+      contains: (uncrewed.vessels["core"].contains ?? []).filter((e) => e.kind !== "crew"),
+    };
+    expect(isCrewed(uncrewed)).toBe(false);
+    // a crew element whose embedded body lacks life-support also fails
+    const noLs = structuredClone(body);
+    noLs.vessels["core"] = {
+      ...noLs.vessels["core"],
+      contains: [{ kind: "crew", type: "pilot", id: "pilot", body: { root: "pilot", vessels: { pilot: {} } } }],
+    };
+    expect(isCrewed(noLs)).toBe(false);
+    // pilots are free: crew never changes the build cost
+    expect(buildCost(cfg("biped"))).toBe(300 + 250);
+  });
+});
+
+describe("pack subsystems: shield generator + fuel tank", () => {
+  const subCfg: GarageConfig = { chassis: "biped", weapons: ["mg", null], armor: {}, modules: 0, shieldGen: true, fuelTank: true };
+
+  test("bodies with subsystems stay parseDocument-valid and 4-port legal", () => {
+    const body = buildMech(subCfg);
+    expect(validateBody(body)).toEqual([]);
+    expect(body.vessels["pack"].ports).toMatchObject({
+      right: { vessel: "head", side: "left" },
+      left: { vessel: "shield-gen", side: "right" },
+      top: { vessel: "fuel-tank", side: "bottom" },
+    });
+    expect(body.vessels["pack"].ports!.bottom).toBeUndefined();
+  });
+
+  test("garage costs: shield-gen 250, fuel-tank 150", () => {
+    expect(buildCost(subCfg)).toBe(300 + 150 + 250 + 150);
+    expect(buildCost({ ...subCfg, shieldGen: false })).toBe(300 + 150 + 150);
+    expect(buildCost({ ...subCfg, fuelTank: false })).toBe(300 + 150 + 250);
+  });
+
+  test("leak/ignite arrive via the existing part_destroyed flow: lawful patches", () => {
+    const m = new MechMirror(buildMech(subCfg));
+    // the fuel tank detonating is just a part_destroyed fact
+    expect(m.applyFact(partDestroyed("fuel-tank"))).toBe(true);
+    expect("fuel-tank" in m.body.vessels).toBe(false);
+    expect(m.body.vessels["pack"].ports!.bottom).toBeUndefined();
+    expect(validateBody(m.body)).toEqual([]);
+    // the shield generator too
+    expect(m.applyFact(partDestroyed("shield-gen"))).toBe(true);
+    expect("shield-gen" in m.body.vessels).toBe(false);
+    expect(validateBody(m.body)).toEqual([]);
+    // and duplicates no-op
+    expect(m.applyFact(partDestroyed("fuel-tank"))).toBe(false);
   });
 });
 

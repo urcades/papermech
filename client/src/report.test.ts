@@ -57,6 +57,16 @@ describe("lifeReport", () => {
     const lines = lifeReport(initial, [weird]);
     expect(lines).toContain("structural change: transmogrify");
   });
+
+  test("the crew element in the core never leaks into or breaks the report", () => {
+    const { initial, mirror } = dramaticLife();
+    // initial bodies now carry the embedded pilot; composePatches flows are
+    // untouched and the summarizer says nothing about the crew
+    expect((initial.vessels["core"].contains ?? []).some((e) => e.kind === "crew")).toBe(true);
+    const lines = lifeReport(initial, mirror.history);
+    expect(lines.some((l) => l.includes("crew") || l.includes("pilot"))).toBe(false);
+    expect(lines[lines.length - 1]).toBe("status: DESTROYED");
+  });
 });
 
 describe("lifeStates", () => {

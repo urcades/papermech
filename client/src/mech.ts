@@ -32,6 +32,8 @@ export const WEAPON_BLURB: Record<WeaponKind, string> = {
 };
 export const BALLISTIC: WeaponKind[] = ["mg", "smg", "burst", "cannon", "rocket"];
 export const POWER_MODULE_COST = 100;
+export const SHIELD_GEN_COST = 250;
+export const FUEL_TANK_COST = 150;
 export const POWER_MODULE_MAX = 2;
 export const ARMOR_PLATE_COST = 50;
 export const ARMOR_MAX_PER_VESSEL = 4;
@@ -54,13 +56,39 @@ export type GarageConfig = {
   armor: Record<string, number>;
   /** heavy power modules in the core: +50 max energy, -0.5 speed each */
   modules?: number;
+  /** pack-left overshield generator: 100-pt Halo-style shield pool */
+  shieldGen?: boolean;
+  /** pack-bottom fuel tank: cheaper jets, leaks and detonates when holed */
+  fuelTank?: boolean;
 };
+
+/**
+ * THE EMBEDDED-BODY SHOWCASE: every mech's core contains a crew element
+ * whose `body` field is a complete, parseDocument-valid paperdoll body of
+ * its own — a pilot vessel strapped to a life-support vessel. papermold's
+ * ConformsToDemand recurses into it (see profiles.ts "crewed").
+ */
+export function pilotBody(): Body {
+  return {
+    root: "pilot",
+    vessels: {
+      pilot: { ports: { bottom: { vessel: "life-support", side: "top" } } },
+      "life-support": { ports: { top: { vessel: "pilot", side: "bottom" } } },
+    },
+  };
+}
+
+export function crewElement(): ContainedElement {
+  return { kind: "crew", type: "pilot", id: "pilot", body: pilotBody() };
+}
 
 export function buildCost(cfg: GarageConfig): number {
   let cost = CHASSIS_COST[cfg.chassis];
   for (const w of cfg.weapons) if (w) cost += WEAPON_COST[w];
   for (const n of Object.values(cfg.armor)) cost += n * ARMOR_PLATE_COST;
   cost += (cfg.modules ?? 0) * POWER_MODULE_COST;
+  if (cfg.shieldGen) cost += SHIELD_GEN_COST;
+  if (cfg.fuelTank) cost += FUEL_TANK_COST;
   return cost;
 }
 
@@ -76,7 +104,8 @@ export function buildMech(cfg: GarageConfig): Body {
     type: "power",
     id: `power-${i}`,
   }));
-  const core: Vessel = { ports: {}, contains: [...armorOf("core"), ...modules] };
+  // the pilot always rides in the core, free of charge (see crewElement)
+  const core: Vessel = { ports: {}, contains: [crewElement(), ...armorOf("core"), ...modules] };
   vessels["core"] = core;
 
   // every frame carries a sensor head and a thruster pack — both are
@@ -88,7 +117,22 @@ export function buildMech(cfg: GarageConfig): Body {
       left: { vessel: "pack", side: "right" },
     },
   };
-  vessels["pack"] = { ports: { right: { vessel: "head", side: "left" } } };
+  const pack: Vessel = { ports: { right: { vessel: "head", side: "left" } } };
+  vessels["pack"] = pack;
+
+  // optional pack-mounted subsystems (pack sides: right→head is taken,
+  // left→shield-gen, top→fuel-tank, bottom stays free — 4-port legal).
+  // NOTE: the tank rides pack.top, not pack.bottom: paperdoll's derived
+  // layout puts pack.bottom on the same grid cell as arm-l (layout
+  // collision), and bodies must stay parseDocument-valid.
+  if (cfg.shieldGen) {
+    pack.ports!.left = { vessel: "shield-gen", side: "right" };
+    vessels["shield-gen"] = { ports: { right: { vessel: "pack", side: "left" } } };
+  }
+  if (cfg.fuelTank) {
+    pack.ports!.top = { vessel: "fuel-tank", side: "bottom" };
+    vessels["fuel-tank"] = { ports: { bottom: { vessel: "pack", side: "top" } } };
+  }
 
   // weapon arms: slot 0 on the left, slot 1 on the right
   const [w0, w1] = cfg.weapons;

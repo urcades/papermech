@@ -35,6 +35,9 @@ export function vesselBox(vessel: string, chassis: ChassisKind): Box {
     treads: { x: 0, y: 0.5, z: 0, hx: 1.5, hy: 0.5, hz: 2 },
     head: { x: 0, y: h + 1.25, z: 0.2, hx: 0.32, hy: 0.25, hz: 0.38 },
     pack: { x: 0, y: h + 0.1, z: -1.25, hx: 0.6, hy: 0.5, hz: 0.3 },
+    // pack-mounted subsystems, mirrors sim.rs exactly
+    "shield-gen": { x: 1.0, y: h + 0.1, z: -1.25, hx: 0.35, hy: 0.4, hz: 0.25 },
+    "fuel-tank": { x: 0, y: h - 0.75, z: -1.25, hx: 0.45, hy: 0.3, hz: 0.25 },
     // structural hubs: pelvis blocks, purely cosmetic
     hips: { x: 0, y: h - 1.4, z: 0, hx: 0.7, hy: 0.3, hz: 0.7 },
     rear: { x: 0, y: h - 1.4, z: -1.0, hx: 0.6, hy: 0.25, hz: 0.6 },
@@ -196,6 +199,33 @@ function buildPack(kit: Kit): THREE.Group {
   return g;
 }
 
+/** Shield generator: emitter fin array with a glowing projector tip. */
+function buildShieldGen(kit: Kit): THREE.Group {
+  const g = new THREE.Group();
+  g.add(at(box(0.3, 0.5, 0.35, kit.plate), 0, -0.1, 0)); // housing
+  for (const [oy, oz] of [[0.05, -0.12], [0.15, 0], [0.05, 0.12]] as const) {
+    const fin = at(box(0.28, 0.4, 0.05, kit.hull), 0, oy + 0.15, oz); // emitter fins
+    fin.rotation.x = oz * 1.4;
+    g.add(fin);
+  }
+  g.add(at(box(0.1, 0.12, 0.1, kit.glow), 0, 0.42, 0)); // projector tip
+  return g;
+}
+
+/** Fuel tank: pressure cylinder with a hazard-accent band and filler cap. */
+function buildFuelTank(kit: Kit): THREE.Group {
+  const g = new THREE.Group();
+  const tank = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.8, 8), kit.plate);
+  tank.rotation.z = Math.PI / 2; // lies across the back
+  g.add(tank);
+  const band = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.14, 8), kit.accent);
+  band.name = "hazard-band";
+  band.rotation.z = Math.PI / 2;
+  g.add(band);
+  g.add(at(box(0.1, 0.14, 0.1, kit.joint), 0.32, 0.2, 0)); // filler cap
+  return g;
+}
+
 // weapon assemblies -----------------------------------------------------------
 // Local frame: origin = arm hitbox center, +z = muzzle direction.
 
@@ -310,6 +340,12 @@ export function compileMesh(body: Body, chassis: ChassisKind, tint: number): THR
         break;
       case "pack":
         assembly = buildPack(kit);
+        break;
+      case "shield-gen":
+        assembly = buildShieldGen(kit);
+        break;
+      case "fuel-tank":
+        assembly = buildFuelTank(kit);
         break;
       case "hips":
         assembly = buildHips(kit, chassis === "quad");

@@ -7,9 +7,11 @@ use std::collections::BTreeMap;
 use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
     BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE,
-    DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState,
+    DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, FUEL_IGNITE_CORE,
+    FUEL_IGNITE_PACK, FUEL_JET_FACTOR, FUEL_LEAK_DRAIN, FUEL_LEAK_HP, Fact, GRAVITY, InputState,
     JET_ACCEL, JET_DRAIN, JET_MAX_RISE, INPUT_STALE_MS, JET_RECOVER, JUMP_IMPULSE,
-    LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE,
+    LASER_CHARGE_MAX_MS, LASER_DRAIN, OVERSHIELD_DELAY_MS, OVERSHIELD_MAX, OVERSHIELD_REGEN,
+    PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE,
     STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE,
     WEAPON_VESSEL_HP,
 };
@@ -106,6 +108,11 @@ pub struct Mech {
     pub energy_max: f64,
     pub ammo: [Option<i64>; 2],
     pub shield_until_ms: u64,
+    /// Overshield pool from a live shield generator; 0 without one. Absorbs
+    /// all incoming damage before hull and regenerates after a quiet window.
+    pub overshield: f64,
+    /// Last moment any damage reached this mech (overshield regen gate).
+    last_damaged_ms: u64,
     /// true after the battery hit 0 mid-burn; jets stay dead until recovery
     pub jet_locked: bool,
     /// ms of laser charge accumulated per slot while the trigger is held
@@ -135,6 +142,16 @@ impl Mech {
         self.shield_until_ms > now_ms
     }
 
+    /// Overshield capacity: 100 while the generator vessel lives, else 0.
+    pub fn overshield_max(&self) -> f64 {
+        if self.vessel_hp.contains_key("shield-gen") { OVERSHIELD_MAX } else { 0.0 }
+    }
+
+    /// Is the fuel tank alive but holed (below half HP)?
+    fn fuel_leaking(&self) -> bool {
+        self.vessel_hp.get("fuel-tank").is_some_and(|hp| *hp < FUEL_LEAK_HP)
+    }
+
     pub fn dash_vel_magnitude(&self) -> f64 {
         self.dash_vel.len()
     }
@@ -162,6 +179,10 @@ impl Mech {
             "core" => at(0.0, h, 0.0, 1.0, 1.0, 1.0),
             "head" => at(0.0, h + 1.25, 0.2, 0.32, 0.25, 0.38),
             "pack" => at(0.0, h + 0.1, -1.25, 0.6, 0.5, 0.3),
+            // pack-mounted subsystems: small soft boxes hugging the torso.
+            // shield-gen rides the pack's LEFT side (+x = screen-left, like arm-l)
+            "shield-gen" => at(1.0, h + 0.1, -1.25, 0.35, 0.4, 0.25),
+            "fuel-tank" => at(0.0, h - 0.75, -1.25, 0.45, 0.3, 0.25),
             // world +x renders screen-left for the wielder, so the LEFT arm
             // lives at +x (and reads correctly mirrored on facing mechs)
             "arm-l" => at(1.5, h, 0.0, 0.5, 0.5, 1.0),
@@ -507,9 +528,10 @@ impl World {
                 }
             }
         }
-        if vessel == "pack" {
+        if vessel == "pack" || vessel == "shield-gen" {
             drops.push((PartKind::Battery, None));
         }
+        // fuel-tank drops nothing: it detonated
         if let Some(plates) = m.armor.remove(vessel) {
             for _ in 0..plates {
                 drops.push((PartKind::Plate, None));
@@ -597,6 +619,7 @@ impl World {
 
     pub fn spawn_mech(&mut self, id: &str, name: &str, spec: MechSpec, x: f64, z: f64, yaw: f64) {
         let vessel_hp = spec.vessel_hp.clone();
+        let has_shield_gen = vessel_hp.contains_key("shield-gen");
         let armor = spec.armor.clone();
         let energy_max = spec.energy_max;
         let ammo = [
@@ -621,6 +644,8 @@ impl World {
                 energy_max,
                 ammo,
                 shield_until_ms: 0,
+                overshield: if has_shield_gen { OVERSHIELD_MAX } else { 0.0 },
+                last_damaged_ms: 0,
                 jet_locked: false,
                 charge_ms: [0.0, 0.0],
                 input: InputState::default(),
@@ -747,6 +772,16 @@ impl World {
             }
             // shared battery regenerates constantly; drains stack on top
             m.energy = (m.energy + ENERGY_REGEN * dt).min(m.energy_max);
+            // a holed fuel tank bleeds the battery continuously
+            if m.fuel_leaking() {
+                m.energy = (m.energy - FUEL_LEAK_DRAIN * dt).max(0.0);
+            }
+            // overshield regenerates only after a quiet window with no damage
+            if m.vessel_hp.contains_key("shield-gen")
+                && now_ms >= m.last_damaged_ms + OVERSHIELD_DELAY_MS
+            {
+                m.overshield = (m.overshield + OVERSHIELD_REGEN * dt).min(OVERSHIELD_MAX);
+            }
             // a client that stopped talking stops acting: zombie connections
             // must not keep firing or thrusting on their last packet
             if m.input_at_ms != u64::MAX && now_ms > m.input_at_ms + INPUT_STALE_MS {
@@ -786,7 +821,13 @@ impl World {
             let pack_ok = !m.spec.vessel_hp.contains_key("pack") || m.vessel_hp.contains_key("pack");
             if m.input.jet && pack_ok && !m.jet_locked && m.energy > 0.0 {
                 m.vy = (m.vy + JET_ACCEL * dt).min(JET_MAX_RISE);
-                m.energy = (m.energy - JET_DRAIN * dt).max(0.0);
+                // an intact fuel tank feeds the jets: cheaper thrust
+                let drain = if m.vessel_hp.contains_key("fuel-tank") {
+                    JET_DRAIN * FUEL_JET_FACTOR
+                } else {
+                    JET_DRAIN
+                };
+                m.energy = (m.energy - drain * dt).max(0.0);
                 // burning to zero cuts the jets until the battery recovers —
                 // otherwise the regen trickle would let you hover forever at 0
                 if m.energy <= 0.0 {
@@ -1248,13 +1289,43 @@ impl World {
         now_ms: u64,
         facts: &mut Vec<Fact>,
     ) {
-        for (shooter, victim, vessel, amount) in hits {
+        // A queue, not a plain loop: fuel-tank detonations enqueue bonus hits
+        // that run through the exact same pipeline (deterministic, no RNG).
+        let mut queue: std::collections::VecDeque<(String, String, String, i64)> = hits.into();
+        while let Some((shooter, victim, vessel, amount)) = queue.pop_front() {
             let Some(m) = self.mechs.get_mut(&victim) else { continue };
             if !m.alive || m.shielded(now_ms) {
+                // aegis full-invuln trumps everything; the overshield does
+                // not tick down while the bubble is up
                 continue;
             }
-            let Some(hp) = m.vessel_hp.get_mut(&vessel) else { continue };
+            if !m.vessel_hp.contains_key(&vessel) {
+                continue;
+            }
+            // any damage reaching the mech restarts the overshield quiet window
+            m.last_damaged_ms = now_ms;
+            // overshield absorbs before hull; the leftover passes through
+            let amount = if m.overshield > 0.0 {
+                let pass = ((amount as f64) - m.overshield).ceil().max(0.0) as i64;
+                m.overshield = (m.overshield - amount as f64).max(0.0);
+                if pass == 0 {
+                    continue; // fully absorbed: no hull damage, no fact
+                }
+                pass
+            } else {
+                amount
+            };
+            // a LEAKING tank hit again detonates: the tank dies outright and
+            // the blast savages the mech's own core and pack
+            let ignited = vessel == "fuel-tank"
+                && m.vessel_hp.get("fuel-tank").is_some_and(|hp| *hp < FUEL_LEAK_HP);
+            let hp = m.vessel_hp.get_mut(&vessel).unwrap();
             *hp -= amount;
+            if ignited {
+                *hp = 0;
+                queue.push_back((shooter.clone(), victim.clone(), "core".into(), FUEL_IGNITE_CORE));
+                queue.push_back((shooter.clone(), victim.clone(), "pack".into(), FUEL_IGNITE_PACK));
+            }
             let destroyed = *hp <= 0;
             let event_id = self.next_fact_id();
             facts.push(Fact::Damage {
@@ -1268,6 +1339,9 @@ impl World {
             if destroyed {
                 let m = self.mechs.get_mut(&victim).unwrap();
                 m.vessel_hp.remove(&vessel);
+                if vessel == "shield-gen" {
+                    m.overshield = 0.0; // generator down: the pool dies with it
+                }
                 let mut drop_idx = self.next_part_id as usize;
                 if vessel == "core" {
                     self.mechs.get_mut(&victim).unwrap().alive = false;
@@ -2153,5 +2227,189 @@ mod tests {
         assert!(hit_facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { amount: 50, .. })), "{hit_facts:?}");
         assert!(hit_facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { amount: 25, .. })), "{hit_facts:?}");
         assert_eq!(w.projectile_count(), 0);
+    }
+
+    // ---- body-depth subsystems: shield generator + fuel tank -----------------
+
+    fn body_with_subsystems(weapons: &[&str], shield: bool, fuel: bool) -> serde_json::Value {
+        let mut b = body_with_head_pack(weapons);
+        if shield {
+            b["vessels"]["shield-gen"] = serde_json::json!({});
+        }
+        if fuel {
+            b["vessels"]["fuel-tank"] = serde_json::json!({});
+        }
+        b
+    }
+
+    fn spawn_sub(w: &mut World, id: &str, shield: bool, fuel: bool, pos: (f64, f64)) {
+        let spec = crate::parts::derive_spec(&body_with_subsystems(&[], shield, fuel)).unwrap();
+        w.spawn_mech(id, id, spec, pos.0, pos.1, 0.0);
+    }
+
+    fn hit(w: &mut World, victim: &str, vessel: &str, amount: i64) -> Vec<crate::model::Fact> {
+        let mut facts = Vec::new();
+        let now = w.now_ms;
+        w.apply_damage(vec![("x".into(), victim.into(), vessel.into(), amount)], now, &mut facts);
+        facts
+    }
+
+    #[test]
+    fn overshield_absorbs_fully_then_leftover_passes_through() {
+        let mut w = world();
+        spawn_sub(&mut w, "b", true, false, (0.0, 0.0));
+        assert_eq!(w.mech("b").unwrap().overshield, 100.0);
+        let core0 = w.mech("b").unwrap().vessel_hp["core"];
+        // 60 into a 100 pool: fully absorbed — no fact, no hull damage
+        let facts = hit(&mut w, "b", "core", 60);
+        assert!(facts.is_empty(), "{facts:?}");
+        let m = w.mech("b").unwrap();
+        assert_eq!(m.vessel_hp["core"], core0);
+        assert_eq!(m.overshield, 40.0);
+        // 60 into a 40 pool: 20 passes through to the hull
+        let facts = hit(&mut w, "b", "core", 60);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { amount: 20, vessel, .. } if vessel == "core")),
+            "{facts:?}"
+        );
+        let m = w.mech("b").unwrap();
+        assert_eq!(m.overshield, 0.0);
+        assert_eq!(m.vessel_hp["core"], core0 - 20);
+    }
+
+    #[test]
+    fn overshield_regenerates_only_after_a_quiet_window() {
+        let mut w = world();
+        spawn_sub(&mut w, "b", true, false, (0.0, 0.0));
+        w.step(1000);
+        hit(&mut w, "b", "core", 60); // pool 100 -> 40, quiet window restarts at 1000
+        // 3s later: still inside the 4s window, no regen
+        for t in [1050u64, 2000, 3000, 4000, 4950] {
+            w.step(t);
+        }
+        assert_eq!(w.mech("b").unwrap().overshield, 40.0, "no regen inside the window");
+        // past the window: 20/s
+        w.step(6000); // gate at 5000; this tick spans 4950..6000
+        let os = w.mech("b").unwrap().overshield;
+        assert!(os > 40.0 && os <= 100.0, "regen after quiet, got {os}");
+        // eventually refills to exactly the cap
+        for t in 0..20u64 {
+            w.step(6000 + (t + 1) * 1000);
+        }
+        assert_eq!(w.mech("b").unwrap().overshield, 100.0);
+    }
+
+    #[test]
+    fn destroying_the_generator_removes_the_pool_for_good() {
+        let mut w = world();
+        spawn_sub(&mut w, "b", true, false, (0.0, 0.0));
+        // burn the pool down first (the gen is protected by its own shield)
+        hit(&mut w, "b", "core", 60);
+        hit(&mut w, "b", "core", 60);
+        assert_eq!(w.mech("b").unwrap().overshield, 0.0);
+        // now kill the generator vessel itself (80 HP)
+        let facts = hit(&mut w, "b", "shield-gen", 80);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { vessel, .. } if vessel == "shield-gen")),
+            "{facts:?}"
+        );
+        let m = w.mech("b").unwrap();
+        assert!(!m.vessel_hp.contains_key("shield-gen"));
+        assert_eq!(m.overshield_max(), 0.0);
+        // a long quiet spell must NOT resurrect the pool
+        for t in 1..30u64 {
+            w.step(t * 1000);
+        }
+        assert_eq!(w.mech("b").unwrap().overshield, 0.0);
+        // and the wreckage shed a battery
+        assert!(w.dropped_parts().any(|p| p.kind == PartKind::Battery));
+    }
+
+    #[test]
+    fn aegis_trumps_and_the_overshield_does_not_tick() {
+        let mut w = world();
+        spawn_sub(&mut w, "b", true, false, (0.0, 0.0));
+        w.mechs.get_mut("b").unwrap().shield_until_ms = 10_000;
+        let facts = hit(&mut w, "b", "core", 60);
+        assert!(facts.is_empty());
+        assert_eq!(w.mech("b").unwrap().overshield, 100.0, "aegis absorbs nothing from the pool");
+    }
+
+    #[test]
+    fn fuel_tank_makes_jets_cheaper() {
+        let drained = |fuel: bool| -> f64 {
+            let mut w = world();
+            spawn_sub(&mut w, "a", false, fuel, (0.0, 0.0));
+            let e0 = w.mech("a").unwrap().energy;
+            let mut jet = input(0.0, 0.0);
+            jet.jet = true;
+            for _ in 0..20 {
+                tick(&mut w, "a", jet);
+            }
+            e0 - w.mech("a").unwrap().energy
+        };
+        let with_tank = drained(true);
+        let without = drained(false);
+        assert!(with_tank < without, "tank must cut jet drain: {with_tank} vs {without}");
+        // net drain ratio: (32*0.6-12)/(32-12) = 7.2/20
+        assert!((with_tank / without - 7.2 / 20.0).abs() < 0.05, "{with_tank} / {without}");
+    }
+
+    #[test]
+    fn holed_tank_leaks_the_battery() {
+        let mut w = world();
+        spawn_sub(&mut w, "a", false, true, (0.0, 0.0));
+        spawn_sub(&mut w, "c", false, true, (10.0, 0.0)); // control: intact tank
+        w.mechs.get_mut("a").unwrap().vessel_hp.insert("fuel-tank".into(), 50); // holed
+        for m in ["a", "c"] {
+            w.mechs.get_mut(m).unwrap().energy = 50.0;
+        }
+        for t in 1..=20u64 {
+            w.step(t * 50); // 1 second total
+        }
+        let ea = w.mech("a").unwrap().energy;
+        let ec = w.mech("c").unwrap().energy;
+        // both regen 12/s; the leaker also loses 4/s
+        assert!((ec - ea - 4.0).abs() < 0.2, "leak must cost ~4/s: a={ea} c={ec}");
+    }
+
+    #[test]
+    fn damaging_a_leaking_tank_detonates_it_deterministically() {
+        let mut w = world();
+        spawn_sub(&mut w, "b", false, true, (0.0, 0.0));
+        // first hit: 70 into 120 leaves 50 (< 60: leaking, but no detonation)
+        let facts = hit(&mut w, "b", "fuel-tank", 70);
+        assert!(!facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { .. })), "{facts:?}");
+        assert_eq!(w.mech("b").unwrap().vessel_hp["fuel-tank"], 50);
+        let core0 = w.mech("b").unwrap().vessel_hp["core"];
+        let pack0 = w.mech("b").unwrap().vessel_hp["pack"];
+        // second hit while leaking: detonation
+        let facts = hit(&mut w, "b", "fuel-tank", 10);
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { vessel, .. } if vessel == "fuel-tank")),
+            "{facts:?}"
+        );
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { vessel, amount: 60, shooter, .. } if vessel == "core" && shooter == "x")),
+            "core takes 60 bonus: {facts:?}"
+        );
+        assert!(
+            facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { vessel, amount: 30, .. } if vessel == "pack")),
+            "pack takes 30 bonus: {facts:?}"
+        );
+        let m = w.mech("b").unwrap();
+        assert!(!m.vessel_hp.contains_key("fuel-tank"));
+        assert_eq!(m.vessel_hp["core"], core0 - 60);
+        assert_eq!(m.vessel_hp["pack"], pack0 - 30);
+        // the tank vaporized: no salvage from it (pack still standing sheds nothing)
+        assert_eq!(w.dropped_parts().count(), 0);
+        // determinism: an identical world produces the identical outcome
+        let mut w2 = world();
+        spawn_sub(&mut w2, "b", false, true, (0.0, 0.0));
+        hit(&mut w2, "b", "fuel-tank", 70);
+        hit(&mut w2, "b", "fuel-tank", 10);
+        let m2 = w2.mech("b").unwrap();
+        assert_eq!(m2.vessel_hp["core"], m.vessel_hp["core"]);
+        assert_eq!(m2.vessel_hp["pack"], m.vessel_hp["pack"]);
     }
 }
