@@ -221,6 +221,16 @@ pub struct Engine {
     next_event_id: u64,
     /// Last sim time we forced a Retain expiry with an empty write tx.
     last_expiry_ms: u64,
+    /// Repair depot pads (x, z). Constant DEPOTS in play; movable in tests.
+    depots: Vec<(f64, f64)>,
+    /// slot -> event_id of that slot's latest Spawn fact. Depot retraction
+    /// only ever touches Damage facts from the CURRENT life: everything at
+    /// or before this id is history and stays in the log.
+    life_start: BTreeMap<String, u64>,
+    /// slot -> earliest sim time the next hull retraction may run.
+    next_repair_ms: BTreeMap<String, u64>,
+    /// slot -> earliest sim time the next limb regrowth may run.
+    next_regrow_ms: BTreeMap<String, u64>,
 }
 
 /// Pragmatic name hygiene: trim, collapse internal whitespace, strip
@@ -267,7 +277,17 @@ impl Engine {
             players: Vec::new(),
             next_event_id,
             last_expiry_ms: 0,
+            depots: DEPOTS.to_vec(),
+            life_start: BTreeMap::new(),
+            next_repair_ms: BTreeMap::new(),
+            next_regrow_ms: BTreeMap::new(),
         }
+    }
+
+    /// Tests park depots wherever the scripted mechs stand.
+    #[cfg(test)]
+    pub fn set_depots(&mut self, depots: Vec<(f64, f64)>) {
+        self.depots = depots;
     }
 
     /// Apply a batch of freshly minted facts everywhere at once: the main
@@ -509,6 +529,7 @@ impl Engine {
         self.players.push(Player { conn_id, player_id: slot.clone(), name: name.clone(), body });
         let bind = Fact::NameBound { event_id: self.fact_id(), player: slot.clone(), name, at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: slot.clone(), at_ms: self.world.now_ms };
+        self.life_start.insert(slot.clone(), fact.event_id());
         self.record(&[bind.clone(), fact.clone()]);
         vec![
             Outbound::To(conn_id, ServerMsg::Welcome { player_id: slot }),
@@ -536,6 +557,7 @@ impl Engine {
         self.world.spawn_mech(&p.player_id, &p.name, spec, x, z, yaw);
         let bind = Fact::NameBound { event_id: self.fact_id(), player: p.player_id.clone(), name: p.name.clone(), at_ms: self.world.now_ms };
         let fact = Fact::Spawn { event_id: self.fact_id(), player: p.player_id.clone(), at_ms: self.world.now_ms };
+        self.life_start.insert(p.player_id.clone(), fact.event_id());
         self.record(&[bind.clone(), fact.clone()]);
         vec![Outbound::Broadcast(ServerMsg::Event { facts: vec![bind, fact] })]
     }
@@ -566,6 +588,9 @@ impl Engine {
         };
         let p = self.players.remove(idx);
         self.world.remove_mech(&p.player_id);
+        self.life_start.remove(&p.player_id);
+        self.next_repair_ms.remove(&p.player_id);
+        self.next_regrow_ms.remove(&p.player_id);
         let fact = Fact::Despawn { event_id: self.fact_id(), player: p.player_id, at_ms: self.world.now_ms };
         self.record(std::slice::from_ref(&fact));
         vec![
@@ -588,13 +613,14 @@ impl Engine {
                 | Fact::Despawn { event_id, .. }
                 | Fact::Salvaged { event_id, .. }
                 | Fact::TerrainDestroyed { event_id, .. }
-                | Fact::NameBound { event_id, .. } => *event_id = id,
+                | Fact::NameBound { event_id, .. }
+                | Fact::PartRestored { event_id, .. } => *event_id = id,
             }
         }
         // Advance the rampage window's clock BEFORE any write: Retain
         // expires aged-out kills at commit time using this value.
         SIM_CLOCK.with(|c| c.set(now_ms));
-        let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
+        let mut tail = Vec::new();
         if !facts.is_empty() {
             self.last_expiry_ms = now_ms;
             self.record(&facts);
@@ -611,17 +637,133 @@ impl Engine {
                         .get(victim_name)
                         .and_then(|p| p.killed_by.get(&by_name).copied())
                         .unwrap_or(1);
-                    out.push(Outbound::To(conn, ServerMsg::Obituary { by_name, times }));
+                    tail.push(Outbound::To(conn, ServerMsg::Obituary { by_name, times }));
                 }
             }
-            out.push(Outbound::Broadcast(ServerMsg::Event { facts }));
-            out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
+            tail.push(Outbound::Broadcast(ServerMsg::Event { facts }));
+            tail.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
         } else if now_ms.saturating_sub(self.last_expiry_ms) >= 1000 {
             // Retain's expiry only advances on writes; on quiet stretches an
             // occasional empty transaction ticks the window forward so
             // rampage counts decay even when nothing is happening.
             self.last_expiry_ms = now_ms;
             self.st.wtx(|_| {});
+            tail.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
+        }
+        // repair depots run after combat facts land, before the snapshot is
+        // cut, so restored HP is visible the same tick it un-happened
+        tail.extend(self.depot_step(now_ms));
+        let mut out = vec![Outbound::Broadcast(ServerMsg::Snapshot(self.snapshot_with(tracers)))];
+        out.extend(tail);
+        out
+    }
+
+    /// THE RETRACTION SHOWCASE. For every living mech parked on a depot pad
+    /// that has taken no damage for [`REPAIR_QUIET_MS`]:
+    ///
+    /// 1. Hull repair: once per [`REPAIR_INTERVAL_MS`], the most recent
+    ///    Damage fact from this mech's CURRENT life whose vessel still
+    ///    exists is RETRACTED — `tx.remove` on the main fold stream. Every
+    ///    downstream view (shooter's damage_dealt table, the analytics
+    ///    Histogram/Stats, the scoreboard) repairs itself incrementally, and
+    ///    the sim gives the HP back (capped at the garage-spec base). The
+    ///    hand-maintained career KeyedStream is un-counted by hand.
+    ///    /replay and the chronicle lose the event: the log is corrected
+    ///    truth, not an append-only diary.
+    /// 2. Limb regrowth: with no retractable damage left, one severed
+    ///    vessel regrows per [`REGROW_INTERVAL_MS`] in [`REGROW_ORDER`],
+    ///    emitting a NEW `PartRestored` fact — clients invert the recorded
+    ///    destruction patch (paperfold `invertPatch`).
+    ///
+    /// Any damage taken resets the quiet window and both cadence timers.
+    fn depot_step(&mut self, now_ms: u64) -> Vec<Outbound> {
+        let mut out = Vec::new();
+        let mut changed = false;
+        let slots: Vec<String> = self.players.iter().map(|p| p.player_id.clone()).collect();
+        for pid in slots {
+            let Some((on_pad, quiet, vessels)) = self.world.mech(&pid).filter(|m| m.alive).map(|m| {
+                (
+                    self.depots.iter().any(|&(x, z)| {
+                        let (dx, dz) = (m.pos.x - x, m.pos.z - z);
+                        dx * dx + dz * dz <= DEPOT_RADIUS * DEPOT_RADIUS
+                    }),
+                    now_ms >= m.last_damaged_ms().saturating_add(REPAIR_QUIET_MS),
+                    m.vessel_hp.keys().cloned().collect::<std::collections::BTreeSet<String>>(),
+                )
+            }) else {
+                self.next_repair_ms.remove(&pid);
+                self.next_regrow_ms.remove(&pid);
+                continue;
+            };
+            if !on_pad || !quiet {
+                // interruption: fresh damage (or stepping off) resets both
+                // the 2s quiet wait and the regrowth cadence
+                self.next_repair_ms.remove(&pid);
+                self.next_regrow_ms.remove(&pid);
+                continue;
+            }
+            let life = self.life_start.get(&pid).copied().unwrap_or(u64::MAX);
+            // most recent current-life Damage fact whose vessel still lives
+            // (a fact against a since-severed vessel is skipped — regrowth
+            // has to bring the vessel back before it becomes retractable)
+            let candidate = self.st.rtx(|(_, bag, ..)| {
+                bag.iter()
+                    .map(|(f, _)| f)
+                    .filter(|f| {
+                        matches!(f, Fact::Damage { victim, event_id, vessel, .. }
+                            if victim == &pid && *event_id > life && vessels.contains(vessel))
+                    })
+                    .max_by_key(Fact::event_id)
+            });
+            if let Some(fact) = candidate {
+                if now_ms < *self.next_repair_ms.entry(pid.clone()).or_insert(now_ms) {
+                    continue;
+                }
+                let Fact::Damage { shooter, vessel, amount, .. } = fact.clone() else { unreachable!() };
+                // the retraction: every fold view downstream repairs itself
+                self.st.wtx(|tx| tx.remove(&fact));
+                self.sensor.retract(fact.event_id());
+                // the career KeyedStream is maintained by hand in record(),
+                // so a retraction has to un-count it by hand too
+                if let Some(name) = self.slot_names.get(&shooter).cloned() {
+                    self.career.wtx(|tx| {
+                        let mut p = tx.get(&name).unwrap_or_default();
+                        p.damage_dealt -= amount;
+                        tx.upsert(&name, &p);
+                    });
+                }
+                self.world.repair_vessel(&pid, &vessel, amount);
+                self.next_repair_ms.insert(pid.clone(), now_ms + REPAIR_INTERVAL_MS);
+                self.next_regrow_ms.remove(&pid); // regrowth waits for a clean hull
+                out.push(Outbound::Broadcast(ServerMsg::Repaired { player: pid.clone(), vessel, amount }));
+                changed = true;
+                continue;
+            }
+            // hull clean: regrow one severed spec vessel per interval
+            let Some(m) = self.world.mech(&pid) else { continue };
+            let mut severed: Vec<String> =
+                m.spec.vessel_hp.keys().filter(|v| !vessels.contains(*v)).cloned().collect();
+            if severed.is_empty() {
+                self.next_regrow_ms.remove(&pid);
+                continue;
+            }
+            if now_ms < *self.next_regrow_ms.entry(pid.clone()).or_insert(now_ms + REGROW_INTERVAL_MS) {
+                continue;
+            }
+            severed.sort_by_key(|v| {
+                REGROW_ORDER.iter().position(|o| o == v).unwrap_or(REGROW_ORDER.len())
+            });
+            let vessel = severed.remove(0);
+            if self.world.restore_vessel(&pid, &vessel) {
+                let fact =
+                    Fact::PartRestored { event_id: self.fact_id(), player: pid.clone(), vessel, at_ms: now_ms };
+                self.record(std::slice::from_ref(&fact));
+                self.next_regrow_ms.insert(pid.clone(), now_ms + REGROW_INTERVAL_MS);
+                out.push(Outbound::Broadcast(ServerMsg::Event { facts: vec![fact] }));
+                changed = true;
+            }
+        }
+        if changed {
             out.push(Outbound::Broadcast(ServerMsg::Gamestate(self.gamestate())));
         }
         out
@@ -1152,6 +1294,219 @@ mod tests {
         let out = e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Sensor { query: "who deployed".into() } });
         let Outbound::To(2, ServerMsg::Sensor { results }) = &out[0] else { panic!("{out:?}") };
         assert!(!results.iter().any(|h| h.line == crate::sensor::DEGRADED_LINE));
+    }
+
+    /// Two cannon shots from p1 into p2, then trigger fingers off.
+    /// Returns (sim time after the second shot, damage facts so far).
+    fn two_shots(e: &mut Engine) -> u64 {
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        let mut now = 0;
+        for seq in 0..2u64 {
+            e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq, input: aim } });
+            now += 1300;
+            e.apply(Cmd::Tick { now_ms: now });
+        }
+        e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 99, input: InputState::default() } });
+        now
+    }
+
+    fn damage_facts(e: &Engine) -> Vec<Fact> {
+        e.replay(None).into_iter().filter(|f| matches!(f, Fact::Damage { .. })).collect()
+    }
+
+    fn p1_damage_dealt(e: &Engine) -> i64 {
+        e.gamestate().scoreboard.iter().find(|r| r.player == "p1").map(|r| r.damage_dealt).unwrap_or(0)
+    }
+
+    /// THE MONEY SHOT: parking the victim on a depot retracts its attacker's
+    /// Damage facts — hull HP comes back AND the shooter's damage_dealt
+    /// fold view, the analytics distribution, and the career row all shrink.
+    #[test]
+    fn depot_retraction_restores_hull_and_shrinks_every_view() {
+        let mut e = fresh("depot-retract");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        e.set_depots(vec![(48.0, 48.0)]); // p2's spawn corner is the pad
+        let now = two_shots(&mut e);
+        let dealt = p1_damage_dealt(&e);
+        assert!(dealt >= 120, "two cannon shots should land: {dealt}");
+        assert_eq!(e.analytics().shots, 2);
+        let hp_before: i64 = e.world.mech("p2").unwrap().vessel_hp.values().sum();
+        // quiet window passes, then one retraction per second
+        let mut repaired_msgs = 0;
+        let mut t = now;
+        for _ in 0..8 {
+            t += 1000;
+            let out = e.apply(Cmd::Tick { now_ms: t });
+            repaired_msgs += out
+                .iter()
+                .filter(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { player, .. }) if player == "p2"))
+                .count();
+        }
+        assert_eq!(repaired_msgs, 2, "both shots un-happen, one per second");
+        assert_eq!(p1_damage_dealt(&e), 0, "shooter's damage_dealt view repaired itself");
+        assert_eq!(e.analytics().shots, 0, "analytics histogram/stats repaired themselves");
+        assert!(damage_facts(&e).is_empty(), "the log is corrected truth: facts are gone");
+        let hp_after: i64 = e.world.mech("p2").unwrap().vessel_hp.values().sum();
+        assert_eq!(hp_after, hp_before + dealt, "hull restored to spec");
+        let alice = e.career().into_iter().find(|r| r.name == "alice").unwrap();
+        assert_eq!(alice.damage_dealt, 0, "career row un-counted by hand");
+        assert_eq!(format!("{:?}", e.career()), format!("{:?}", e.career_walk()), "career oracle still agrees");
+    }
+
+    #[test]
+    fn depot_waits_for_the_quiet_window() {
+        let mut e = fresh("depot-quiet");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        e.set_depots(vec![(48.0, 48.0)]);
+        let now = two_shots(&mut e); // last damage at `now`
+        // 1.5s later: inside the 2s quiet window — nothing retracts
+        let out = e.apply(Cmd::Tick { now_ms: now + 1500 });
+        assert!(!out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { .. }))));
+        assert_eq!(damage_facts(&e).len(), 2);
+        // 2.1s later: quiet — the first retraction fires
+        let out = e.apply(Cmd::Tick { now_ms: now + 2100 });
+        assert!(out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { .. }))));
+        assert_eq!(damage_facts(&e).len(), 1);
+    }
+
+    #[test]
+    fn depot_never_touches_previous_lives() {
+        let mut e = fresh("depot-life");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        let now = fire_until_kills(&mut e, 1, 0);
+        e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 999, input: InputState::default() } });
+        let old_damage = damage_facts(&e).len();
+        let kills = e.gamestate().scoreboard.iter().find(|r| r.player == "p1").unwrap().kills;
+        // bob rebuilds onto a depot pad and lingers, undamaged this life
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Respawn { body: body("biped", &["cannon"], &[]) } });
+        e.set_depots(vec![(48.0, 48.0)]);
+        let mut t = now;
+        for _ in 0..10 {
+            t += 1000;
+            let out = e.apply(Cmd::Tick { now_ms: t });
+            assert!(
+                !out.iter().any(|o| matches!(
+                    o,
+                    Outbound::Broadcast(ServerMsg::Repaired { .. })
+                        | Outbound::Broadcast(ServerMsg::Event { .. })
+                )),
+                "previous-life damage must stay in the log"
+            );
+        }
+        assert_eq!(damage_facts(&e).len(), old_damage, "old facts untouched");
+        assert_eq!(e.gamestate().scoreboard.iter().find(|r| r.player == "p1").unwrap().kills, kills);
+    }
+
+    #[test]
+    fn depot_regrows_limbs_in_tactical_order() {
+        let mut e = fresh("depot-regrow");
+        // a body with head + pack (parts::tests::body always builds them)
+        join(&mut e, 1, "alice");
+        e.set_depots(vec![(-48.0, -48.0)]); // p1's spawn corner
+        e.world.strip_vessel("p1", "head");
+        e.world.strip_vessel("p1", "pack");
+        e.world.strip_vessel("p1", "leg-l");
+        let mut restored: Vec<(String, u64)> = Vec::new();
+        let mut t = 2000; // past the never-damaged quiet floor
+        for _ in 0..14 {
+            t += 1000;
+            e.apply(Cmd::Tick { now_ms: t });
+        }
+        for f in e.replay(None) {
+            if let Fact::PartRestored { player, vessel, at_ms, .. } = f {
+                assert_eq!(player, "p1");
+                restored.push((vessel, at_ms));
+            }
+        }
+        let order: Vec<&str> = restored.iter().map(|(v, _)| v.as_str()).collect();
+        assert_eq!(order, vec!["head", "pack", "leg-l"], "most tactical first");
+        assert!(restored.windows(2).all(|w| w[1].1 - w[0].1 >= REGROW_INTERVAL_MS), "3s cadence: {restored:?}");
+        let m = e.world.mech("p1").unwrap();
+        assert_eq!(m.vessel_hp["head"], HEAD_HP);
+        assert_eq!(m.vessel_hp["pack"], PACK_HP);
+        assert_eq!(m.vessel_hp["leg-l"], m.spec.vessel_hp["leg-l"]);
+    }
+
+    #[test]
+    fn taking_damage_interrupts_repair_and_regrowth() {
+        let mut e = fresh("depot-interrupt");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        e.set_depots(vec![(-48.0, -48.0)]); // p1 stands on the pad
+        e.world.strip_vessel("p1", "head");
+        // p1 waits; 1s before the head would regrow, bob opens fire
+        e.apply(Cmd::Tick { now_ms: 2500 }); // arms the regrow timer (due 5500)
+        let aim = InputState { fire: [true, false], ..Default::default() };
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Input { seq: 1, input: aim } });
+        let out = e.apply(Cmd::Tick { now_ms: 4500 }); // bob's shot lands
+        assert!(
+            out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Event { facts })
+                if facts.iter().any(|f| matches!(f, Fact::Damage { victim, .. } if victim == "p1")))),
+            "the interruption shot must land: {out:?}"
+        );
+        e.apply(Cmd::Wire { conn_id: 2, cmd: WireCmd::Input { seq: 2, input: InputState::default() } });
+        // 5500 passes with the timer reset: no regrowth, window not quiet yet
+        let out = e.apply(Cmd::Tick { now_ms: 5600 });
+        assert!(!out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { .. }))));
+        assert!(!e.replay(None).iter().any(|f| matches!(f, Fact::PartRestored { .. })));
+        // quiet again at 6500: hull repair runs FIRST (retract bob's shot),
+        // and only then, 3s later, the head regrows
+        let mut t = 5600;
+        let mut first_repair = None;
+        let mut regrow_at = None;
+        for _ in 0..12 {
+            t += 500;
+            let out = e.apply(Cmd::Tick { now_ms: t });
+            if first_repair.is_none()
+                && out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { .. })))
+            {
+                first_repair = Some(t);
+            }
+        }
+        for f in e.replay(None) {
+            if let Fact::PartRestored { at_ms, .. } = f {
+                regrow_at = Some(at_ms);
+            }
+        }
+        let repair = first_repair.expect("hull repair after quiet returns");
+        assert!(repair >= 4500 + REPAIR_QUIET_MS, "no repair inside the quiet window");
+        let regrow = regrow_at.expect("head regrows once the hull is clean");
+        assert!(regrow >= repair + REGROW_INTERVAL_MS, "regrowth waits behind hull repair: {repair} {regrow}");
+    }
+
+    #[test]
+    fn depot_does_nothing_off_pad_or_dead() {
+        let mut e = fresh("depot-null");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "bob");
+        // default depots are mid-arena; both mechs sit in spawn corners
+        let now = two_shots(&mut e);
+        let facts_before = damage_facts(&e).len();
+        let mut t = now;
+        for _ in 0..6 {
+            t += 1000;
+            let out = e.apply(Cmd::Tick { now_ms: t });
+            assert!(!out.iter().any(|o| matches!(o, Outbound::Broadcast(ServerMsg::Repaired { .. }))));
+        }
+        assert_eq!(damage_facts(&e).len(), facts_before, "off-pad: nothing retracts");
+        // dead mechs get nothing either, even on a pad
+        let now = fire_until_kills(&mut e, 1, t);
+        e.apply(Cmd::Wire { conn_id: 1, cmd: WireCmd::Input { seq: 777, input: InputState::default() } });
+        e.set_depots(vec![(48.0, 48.0)]);
+        let facts_before = damage_facts(&e).len();
+        let mut t = now;
+        for _ in 0..6 {
+            t += 1000;
+            let out = e.apply(Cmd::Tick { now_ms: t });
+            assert!(!out.iter().any(|o| matches!(
+                o,
+                Outbound::Broadcast(ServerMsg::Repaired { .. }) | Outbound::Broadcast(ServerMsg::Event { .. })
+            )));
+        }
+        assert_eq!(damage_facts(&e).len(), facts_before, "dead: nothing retracts or regrows");
     }
 
     #[test]

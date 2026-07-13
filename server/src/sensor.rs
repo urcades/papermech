@@ -85,6 +85,14 @@ impl Sensor {
         self.st.wtx(|tx| tx.upsert(&fact.event_id(), &(line, at_ms)));
     }
 
+    /// Forget one indexed fact (depot retraction: the event un-happened, so
+    /// the sensor must stop recalling it). Unknown ids are no-ops.
+    pub fn retract(&mut self, event_id: u64) {
+        self.st.wtx(|tx| {
+            tx.remove(&event_id);
+        });
+    }
+
     /// Hybrid search: BM25 and HNSW hit lists fused by reciprocal rank.
     /// Empty index or blank query degrade to an empty result set. A
     /// `degraded` sensor suite (head vessel destroyed) returns at most
@@ -150,6 +158,10 @@ fn describe(fact: &Fact) -> Option<(String, u64)> {
         )),
         Fact::NameBound { event_id, player, name, at_ms } => Some((
             format!("[{event_id}] {player} is piloted by {name}"),
+            *at_ms,
+        )),
+        Fact::PartRestored { event_id, player, vessel, at_ms } => Some((
+            format!("[{event_id}] a repair depot regrew {player}'s {vessel}"),
             *at_ms,
         )),
         Fact::Damage { .. } => None,

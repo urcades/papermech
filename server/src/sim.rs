@@ -125,6 +125,10 @@ pub struct Mech {
     /// Salvaged battery packs bolted on mid-match: heavy, like garage
     /// power modules, so each one costs the same 0.5 u/s of top speed.
     battery_modules: u32,
+    /// The loadout as built in the garage — `shed_vessel` takes weapons out
+    /// of `spec.weapons` when arms come off, so depot regrowth restores the
+    /// original gun from this copy (with REGROW_AMMO_FRAC of a magazine).
+    original_weapons: [Option<WeaponKind>; 2],
 }
 
 impl Mech {
@@ -150,6 +154,11 @@ impl Mech {
     /// Is the fuel tank alive but holed (below half HP)?
     fn fuel_leaking(&self) -> bool {
         self.vessel_hp.get("fuel-tank").is_some_and(|hp| *hp < FUEL_LEAK_HP)
+    }
+
+    /// Last moment any damage reached this mech (depot quiet-window gate).
+    pub fn last_damaged_ms(&self) -> u64 {
+        self.last_damaged_ms
     }
 
     pub fn dash_vel_magnitude(&self) -> f64 {
@@ -685,6 +694,47 @@ impl World {
         })
     }
 
+    /// Depot hull repair: give `amount` HP back to a living vessel, capped
+    /// at the vessel's garage-spec base (armor bonus included; plates bolted
+    /// on mid-match can leave the vessel above cap — then nothing heals but
+    /// the retraction still stands: the log is corrected truth). Returns the
+    /// HP actually applied, or None when the mech/vessel doesn't qualify.
+    pub fn repair_vessel(&mut self, id: &str, vessel: &str, amount: i64) -> Option<i64> {
+        let m = self.mechs.get_mut(id)?;
+        if !m.alive {
+            return None;
+        }
+        let cap = *m.spec.vessel_hp.get(vessel)?;
+        let hp = m.vessel_hp.get_mut(vessel)?;
+        let healed = (cap - *hp).clamp(0, amount);
+        *hp += healed;
+        Some(healed)
+    }
+
+    /// Depot limb regrowth: bring a severed vessel back at its garage-spec
+    /// base HP. A regrown arm returns with its ORIGINAL weapon (shed took it
+    /// out of `spec.weapons` when the arm came off) and a quarter magazine.
+    /// Returns false when the mech is dead/missing or the vessel is not a
+    /// severed spec vessel.
+    pub fn restore_vessel(&mut self, id: &str, vessel: &str) -> bool {
+        let Some(m) = self.mechs.get_mut(id) else { return false };
+        if !m.alive || m.vessel_hp.contains_key(vessel) {
+            return false;
+        }
+        let Some(&base) = m.spec.vessel_hp.get(vessel) else { return false };
+        m.vessel_hp.insert(vessel.to_string(), base);
+        if let Some(slot) = ARM_SLOTS.iter().position(|a| *a == vessel) {
+            if m.spec.weapons[slot].is_none() {
+                m.spec.weapons[slot] = m.original_weapons[slot];
+            }
+            m.ammo[slot] = m.spec.weapons[slot].and_then(|w| {
+                w.ammo_max().map(|max| (max as f64 * crate::model::REGROW_AMMO_FRAC) as i64)
+            });
+            m.charge_ms[slot] = 0.0;
+        }
+        true
+    }
+
     pub fn spawn_mech(&mut self, id: &str, name: &str, spec: MechSpec, x: f64, z: f64, yaw: f64) {
         let vessel_hp = spec.vessel_hp.clone();
         let has_shield_gen = vessel_hp.contains_key("shield-gen");
@@ -694,6 +744,7 @@ impl World {
             spec.weapons[0].and_then(|w| w.ammo_max()),
             spec.weapons[1].and_then(|w| w.ammo_max()),
         ];
+        let original_weapons = spec.weapons;
         self.mechs.insert(
             id.to_string(),
             Mech {
@@ -726,6 +777,7 @@ impl World {
                 next_burst_ms: 0,
                 next_fire_ms: [0, 0],
                 battery_modules: 0,
+                original_weapons,
             },
         );
     }
@@ -1860,6 +1912,66 @@ mod tests {
         let hp_before = w.mech("a").unwrap().vessel_hp["core"];
         w.salvage("a", plate, "core").unwrap();
         assert_eq!(w.mech("a").unwrap().vessel_hp["core"], hp_before + 50);
+    }
+
+    #[test]
+    fn depot_restore_regrows_arm_with_original_weapon_and_quarter_mag() {
+        let mut w = world();
+        // shooter lined up with b's LEFT arm (world x = +1.5 for b at x 0)
+        spawn(&mut w, "a", "biped", &["cannon"], (1.5, 0.0));
+        spawn(&mut w, "b", "biped", &["mg"], (1.5 - 1.5, 20.0));
+        // pound the arm (100 HP / 60 dmg = 2 shots) until it comes off
+        let mut severed = false;
+        for _ in 0..6 {
+            let mut inp = input(0.0, 0.0);
+            inp.fire = [true, false];
+            w.set_input("a", inp);
+            let facts = w.step(w.now_ms + 1300);
+            if facts.iter().any(|f| matches!(f, Fact::PartDestroyed { vessel, .. } if vessel == "arm-l")) {
+                severed = true;
+                break;
+            }
+        }
+        assert!(severed, "never severed the arm");
+        let b = w.mech("b").unwrap();
+        assert!(!b.vessel_hp.contains_key("arm-l"));
+        assert_eq!(b.spec.weapons[0], None, "shed took the gun");
+        // depot regrowth: vessel back at spec base, original gun, 25% ammo
+        assert!(w.restore_vessel("b", "arm-l"));
+        let b = w.mech("b").unwrap();
+        assert_eq!(b.vessel_hp["arm-l"], WEAPON_VESSEL_HP);
+        assert_eq!(b.spec.weapons[0], Some(WeaponKind::Mg));
+        assert_eq!(b.ammo[0], Some((300.0 * crate::model::REGROW_AMMO_FRAC) as i64));
+        // and it fires again
+        w.set_input("a", input(0.0, 0.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        w.set_input("b", inp);
+        // b spawned yaw 0 facing +z away from a; the shot just needs ammo+arm
+        let before = w.mech("b").unwrap().ammo[0].unwrap();
+        w.step(w.now_ms + 1300);
+        assert!(w.mech("b").unwrap().ammo[0].unwrap() < before, "regrown arm fires");
+        // double-restore and unknown vessels are refused
+        assert!(!w.restore_vessel("b", "arm-l"));
+        assert!(!w.restore_vessel("b", "arm-x"));
+    }
+
+    #[test]
+    fn depot_repair_caps_at_spec_base() {
+        let mut w = world();
+        spawn_facing_neg_z(&mut w, "a", &["cannon"], 40.0);
+        spawn(&mut w, "b", "biped", &[], (0.0, 20.0));
+        let mut inp = input(0.0, 0.0);
+        inp.fire = [true, false];
+        w.set_input("a", inp);
+        w.step(w.now_ms + 1300); // one 60-damage core hit
+        assert_eq!(w.mech("b").unwrap().vessel_hp["core"], 240);
+        // over-repair clamps to the garage-spec base
+        assert_eq!(w.repair_vessel("b", "core", 100), Some(60));
+        assert_eq!(w.mech("b").unwrap().vessel_hp["core"], 300);
+        assert_eq!(w.repair_vessel("b", "core", 60), Some(0), "already at cap");
+        assert_eq!(w.repair_vessel("b", "arm-x", 10), None, "unknown vessels don't heal");
+        assert_eq!(w.repair_vessel("nobody", "core", 10), None);
     }
 
     fn body_w(w0: &str) -> serde_json::Value {

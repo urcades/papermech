@@ -5,7 +5,7 @@
 
 import type { Body } from "paperdoll";
 import type { PaperfoldDocument } from "paperfold";
-import { PAPERFOLD_PROTOCOL, applyPatch, diffBodies } from "paperfold";
+import { PAPERFOLD_PROTOCOL, applyPatch, diffBodies, invertPatch } from "paperfold";
 
 import type { Fact } from "./protocol";
 
@@ -79,6 +79,11 @@ export function factToPatch(fact: Fact, body: Body): PaperfoldDocument | null {
     if (!d.ok) throw new Error(`unlawful salvage diff for ${vessel}`);
     return d.value;
   }
+  if ("part_restored" in fact) {
+    // handled with history context in MechMirror (invertPatch of the
+    // recorded destruction patch); this path is the observer fallback
+    return reconstructVesselPatch(body, fact.part_restored.vessel);
+  }
   if ("kill" in fact) {
     return {
       protocol: PAPERFOLD_PROTOCOL,
@@ -90,13 +95,61 @@ export function factToPatch(fact: Fact, body: Body): PaperfoldDocument | null {
   return null;
 }
 
+/** Canonical port anchor for every regrowable vessel (mirrors mech.ts). */
+const VESSEL_ANCHORS: Record<string, { host: string; hostSide: string; side: string }> = {
+  head: { host: "core", hostSide: "top", side: "bottom" },
+  pack: { host: "head", hostSide: "left", side: "right" },
+  "shield-gen": { host: "pack", hostSide: "left", side: "right" },
+  "fuel-tank": { host: "pack", hostSide: "top", side: "bottom" },
+  "arm-l": { host: "core", hostSide: "left", side: "right" },
+  "arm-r": { host: "core", hostSide: "right", side: "left" },
+  treads: { host: "core", hostSide: "bottom", side: "top" },
+  "leg-l": { host: "hips", hostSide: "left", side: "right" },
+  "leg-r": { host: "hips", hostSide: "right", side: "left" },
+  "leg-fl": { host: "hips", hostSide: "left", side: "right" },
+  "leg-fr": { host: "hips", hostSide: "right", side: "left" },
+  "leg-bl": { host: "rear", hostSide: "left", side: "right" },
+  "leg-br": { host: "rear", hostSide: "right", side: "left" },
+};
+
+/**
+ * Fallback reconstruction for a part_restored fact when no destruction
+ * patch was recorded (an observer who joined after the sever): rebuild the
+ * vessel bare at its canonical port, like the salvage-regrow path. The
+ * exact inverse (weapon contents included) needs the recorded patch —
+ * see MechMirror.applyFact.
+ */
+export function reconstructVesselPatch(body: Body, vessel: string): PaperfoldDocument | null {
+  if (vessel in body.vessels) return null; // stale/duplicate fact
+  const anchor = VESSEL_ANCHORS[vessel];
+  if (!anchor || !(anchor.host in body.vessels)) return null;
+  const after: Body = structuredClone(body) as Body;
+  (after.vessels as Record<string, unknown>)[vessel] = {
+    ports: { [anchor.side]: { vessel: anchor.host, side: anchor.hostSide } },
+  };
+  const hostPorts = (after.vessels[anchor.host].ports ?? {}) as Record<string, unknown>;
+  hostPorts[anchor.hostSide] = { vessel, side: anchor.side };
+  (after.vessels[anchor.host] as { ports?: unknown }).ports = hostPorts;
+  const d = diffBodies(body, after);
+  if (!d.ok) throw new Error(`unlawful part_restored reconstruction for ${vessel}`);
+  return d.value;
+}
+
 /**
  * A mech's client-side structural mirror: the current body plus the patch
  * history that produced it. Reset wholesale on (re)spawn.
+ *
+ * PAPERFOLD INVERSION SHOWCASE: `severedAt` remembers, per vessel, which
+ * history entry deleted it. A part_restored fact applies the exact
+ * `invertPatch` of that recorded destruction — the vessel returns with
+ * everything it structurally carried (its mounted weapon included),
+ * because the inverse of a lawful deletion is a lawful insertion.
  */
 export class MechMirror {
   body: Body;
   history: PaperfoldDocument[] = [];
+  /** vessel -> index into `history` of the patch that severed it */
+  severedAt = new Map<string, number>();
 
   constructor(body: Body) {
     this.body = structuredClone(body) as Body;
@@ -104,10 +157,23 @@ export class MechMirror {
 
   /** Apply one fact; returns true when the body structurally changed. */
   applyFact(fact: Fact): boolean {
-    const patch = factToPatch(fact, this.body);
+    let patch: PaperfoldDocument | null;
+    if ("part_restored" in fact) {
+      const vessel = fact.part_restored.vessel;
+      if (vessel in this.body.vessels) return false; // stale/duplicate fact
+      const idx = this.severedAt.get(vessel);
+      patch =
+        idx === undefined
+          ? reconstructVesselPatch(this.body, vessel) // observer fallback
+          : invertPatch(this.history[idx]);
+      if (patch) this.severedAt.delete(vessel);
+    } else {
+      patch = factToPatch(fact, this.body);
+    }
     if (!patch) return false;
     const r = applyPatch(this.body, patch);
     if (!r.ok) throw new Error(`patch refused: ${r.errors.map((e) => e.message).join("; ")}`);
+    if ("part_destroyed" in fact) this.severedAt.set(fact.part_destroyed.vessel, this.history.length);
     this.body = r.value;
     this.history.push(patch);
     return true;
@@ -116,5 +182,6 @@ export class MechMirror {
   respawn(body: Body): void {
     this.body = structuredClone(body) as Body;
     this.history = [];
+    this.severedAt.clear();
   }
 }

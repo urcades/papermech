@@ -98,6 +98,18 @@ export class Fx {
     }
   }
 
+  /** Depot repair: a soft green sparkle rising off the hull. */
+  repairSparkle(at: THREE.Vector3, size = 1): void {
+    for (let i = 0; i < Math.round(8 * size); i++) {
+      const jitter = new THREE.Vector3((Math.random() - 0.5) * 1.6, Math.random() * 1.2, (Math.random() - 0.5) * 1.6);
+      this.spawnBox(at.clone().add(jitter), 0.1 + Math.random() * 0.14, i % 3 ? 0x5cff9b : 0xc8ffe0, 600 + Math.random() * 400, {
+        basic: true,
+        vel: new THREE.Vector3((Math.random() - 0.5) * 0.6, 1.6 + Math.random() * 1.2, (Math.random() - 0.5) * 0.6),
+        spin: new THREE.Vector3(3, 4, 2),
+      });
+    }
+  }
+
   smokePuff(at: THREE.Vector3, size = 0.4): void {
     this.spawnBox(at, size + Math.random() * 0.3, 0x2b2530, 1400 + Math.random() * 800, {
       vel: new THREE.Vector3((Math.random() - 0.5) * 0.7, 1.1 + Math.random() * 0.8, (Math.random() - 0.5) * 0.7),

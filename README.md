@@ -55,7 +55,10 @@ Because the fact log is durable, it doubles as the match's demo file:
   also carries a `nemesis`: the name that has killed this pilot the most.
   The old read-time log walk survives as the test oracle proving the
   incremental store equals it, slot reuse included. JSON, sorted by kills.
-- `GET /replay?limit=N` — the full ordered fact log as JSON.
+- `GET /replay?limit=N` — the full ordered fact log as JSON. **Note:** the
+  log is *corrected truth* — repair depots RETRACT Damage facts (see
+  “Repair depots”), so `/replay` and the chronicle lose those events. That
+  is the design, not a bug: repaired damage never happened.
 - `GET /analytics` — the damage-per-shot distribution, maintained
   incrementally by fold sinks (a `Histogram` over `Damage.amount` plus
   running `Stats` moments): shot count, mean, stddev, p50/p90/p99. JSON,
@@ -221,6 +224,46 @@ cap. Salvage deliberately ignores the garage budget — winning fights lets
 your mech outgrow what money can buy. The in-range/claim rules are a
 paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 
+## Repair depots
+
+Three glowing green-cross pads on the mid-lane plazas (`DEPOTS` in
+`model.rs`, radius 5, mirrored in the client). Stand on one, take no
+damage for **2 s**, and damage **un-happens** — in two escalating stages:
+
+1. **Hull repair = fact retraction (the fold showcase).** Once per second
+   the server finds your most recent `Damage` fact *from this life* whose
+   vessel still exists and **retracts it**: `tx.remove` on the main fold
+   stream, plus the HP given back in the sim (capped at the garage-spec
+   base). Every downstream view repairs itself incrementally — the
+   *shooter's* `damage_dealt` table drops, the analytics Histogram/Stats
+   shrink, the career row is un-counted, the scoreboard follows. Clients
+   get a serialize-only `repaired` message for the green sparkle and soft
+   chime; the snapshot already carries the climbing HP.
+2. **Limb regrowth = patch inversion (the paperfold showcase).** With no
+   retractable damage left, one severed vessel regrows every 3 s in
+   tactical order (head, pack, arms, legs, then the rest — the fuel tank
+   regrows whole, detonation history notwithstanding), emitting a new
+   `PartRestored` fact. The client applies paperfold **`invertPatch`** of
+   the *recorded destruction patch* — the arm returns carrying the exact
+   weapon it structurally left with (plus a quarter magazine server-side),
+   and papermold re-judges: SENSORS OFFLINE un-flips as the head regrows.
+   Observers who never saw the sever fall back to reconstructing the
+   vessel, like the salvage-regrow path.
+
+Taking any damage resets the quiet window and the regrowth cadence.
+Depots do nothing for dead mechs and never touch previous lives (each
+life's `Spawn` event id fences retraction). They restore neither energy
+nor ammo — crates and batteries keep their role.
+
+> **The log is corrected truth.** A retracted `Damage` fact is *gone*:
+> `/replay`, the chronicle, and the analytics all forget the event, by
+> design. The durable log is not an append-only diary — cheap, exact
+> retraction is the whole point of running the state on fold.
+
+Compatibility: `PartRestored` is appended at the very END of the `Fact`
+enum (after `NameBound`) so previously stored postcard data still decodes
+by variant index; `MECH_FRESH=1` remains the clean-slate escape hatch.
+
 ## Destructible terrain
 
 The low **and mid-tier** buildings (half-height ≤ 14, i.e. up to 28u tall)
@@ -311,6 +354,11 @@ Beyond the scoreboard tables, the fact stream fans out to:
   `obituary` message ("killed by X — Nth time"), shown on the garage
   death note.
 
+- **repair depots** — the same stream run in reverse: parking on a pad
+  RETRACTS your attackers' recent Damage facts one by one (`tx.remove`),
+  and every view above repairs itself incrementally — no recomputation,
+  no compensating events. See "Repair depots".
+
 **Reopening older DBs:** new pipeline branches (and the sensor/career side
 stores) backfill only from facts applied after they exist — a pre-showcase
 DB keeps its log and scoreboard intact, but kill feed/rampage/analytics/
@@ -356,6 +404,8 @@ cd server && cargo test    # 81 tests: parts, sim (incl. hyper-burst), engine + 
 npm test                   # 55 tests: garage builds, profiles, patches, mesh, terrain, chronicle
 cd server && cargo test    # 79 tests: parts, sim, engine + fold views, sensor, career
 npm test                   # 55 tests: garage builds, profiles, patches, mesh, chronicle
+cd server && cargo test    # 111 tests: + depot retraction, regrowth order, interruption
+npm test                   # 79 tests: + part_restored inversion, fallback, papermold un-flips
 ```
 
 ## Layout
