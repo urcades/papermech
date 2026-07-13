@@ -48,11 +48,18 @@ views survive restarts, and event ids continue where the last run stopped.
 
 Because the fact log is durable, it doubles as the match's demo file:
 
-- `GET /career` — all-time stats per pilot **name** (not slot), computed by a
-  read-time walk of the log: `NameBound` facts partition slot history into
-  name ranges, so a slot reused by another pilot never leaks kills. JSON,
-  sorted by kills. Nothing cached — the log is the queryable truth.
+- `GET /career` — all-time stats per pilot **name** (not slot), served from a
+  durable fold `KeyedStream<name, CareerProfile>` updated incrementally as
+  facts apply (the engine resolves slot→name with the live `NameBound`
+  binding, so a slot reused by another pilot never leaks kills). Each row
+  also carries a `nemesis`: the name that has killed this pilot the most.
+  The old read-time log walk survives as the test oracle proving the
+  incremental store equals it, slot reuse included. JSON, sorted by kills.
 - `GET /replay?limit=N` — the full ordered fact log as JSON.
+- `GET /analytics` — the damage-per-shot distribution, maintained
+  incrementally by fold sinks (a `Histogram` over `Damage.amount` plus
+  running `Stats` moments): shot count, mean, stddev, p50/p90/p99. JSON,
+  CORS-open like `/career`.
 - `http://localhost:5173/?replay=1` (`&server=<port>` as usual) — the **match
   chronicle**: instead of joining, the client fetches `/replay` and renders a
   scrubbable timeline — the event feed around the cursor plus each mech's
@@ -166,15 +173,48 @@ right after `welcome`, then stay in sync on facts alone.
 
 The Tab overlay carries a **SENSOR** section: type a natural-language query
 ("who lost a leg", "kill confirmed") and the server returns the most
-semantically relevant battle events. Every noteworthy fact (kills, severed
-parts, salvage, spawns — Damage is skipped as too high-frequency) is
-rendered into a human line, embedded with bogkit's **ese** (Embedded Static
-Embeddings — the whole model compiles into the binary, no runtime downloads)
-and inserted into an **anny** HNSW index under cosine distance. Queries
-embed the same way and return the top 8 nearest lines with timestamps and
-scores, targeted to the asking connection only. The index is in-memory for
-the server's lifetime, re-seeded from the durable fold fact log on restart.
+relevant battle events. Every noteworthy fact (kills, severed parts,
+salvage, spawns — Damage is skipped as too high-frequency) is rendered into
+a human line and upserted into a **durable fold `KeyedStream`** that fans
+out to three incrementally-maintained views: a **BM25** full-text index,
+fold's retractable **HNSW** terminal over **ese** embeddings (Embedded
+Static Embeddings — the whole model compiles into the binary; the embedding
+runs inside the pipeline via `Map`, so vectors persist and nothing is
+re-embedded on restart), and an id→line table. Queries run both searches
+and fuse them by **reciprocal rank** (RRF, k=60): exact tokens hit BM25,
+paraphrases hit the semantic index. Results are targeted to the asking
+connection only. The index lives in its own keyspace dir (`<db>.sensor`).
 See `server/src/sensor.rs`.
+
+**Blinded sensors:** if your mech was built with a head vessel and it has
+been shot off, the sensor terminal degrades — at most 2 results behind a
+leading `[SENSORS DEGRADED — head unit destroyed]` line.
+
+## Fold pipeline showcase
+
+Beyond the scoreboard tables, the fact stream fans out to:
+
+- **kill feed** — `Filter(Kill) → ScoreBy(event_id) → Ranked`: gamestate
+  reads `top(8)` off a maintained ordered index instead of rescanning and
+  resorting the bag every broadcast.
+- **rampage window** — `Filter(Kill) → Retain(30 s) → per-killer count`:
+  fold's `Retain` retracts each kill as it ages past the horizon, so the
+  table always reads "kills in the last 30 s". Surfaced in gamestate as
+  `rampage`; the client flashes DOUBLE KILL / TRIPLE KILL / RAMPAGE.
+  (Retain's clock only advances on writes, so quiet ticks commit an empty
+  transaction about once a second to let windows decay.)
+- **match analytics** — `Filter(Damage) → (Histogram, Stats)` behind
+  `GET /analytics`.
+- **nemesis** — a `Multimap<killer, victim>` relation branch, plus
+  `killed_by` counts in the career profile store: `/career` rows carry a
+  `nemesis`, and on death the server sends the victim a targeted
+  `obituary` message ("killed by X — Nth time"), shown on the garage
+  death note.
+
+**Reopening older DBs:** new pipeline branches (and the sensor/career side
+stores) backfill only from facts applied after they exist — a pre-showcase
+DB keeps its log and scoreboard intact, but kill feed/rampage/analytics/
+career rows start counting from the upgrade onward.
 **Death report + killcam scrubber (paperfold as a value):** every patch a
 life produces is retained; on death the whole list is folded into ONE net
 patch with paperfold `composePatches` and summarized on the garage screen
@@ -186,12 +226,8 @@ captioned from its patch. Change itself, shown to the player as data.
 ## Tests
 
 ```sh
-cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
-npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
-cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
-npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
-cd server && cargo test    # 60 tests: parts, sim, engine + fold views, sensor
-npm test                   # 34 tests: garage builds, profiles, patches, mesh
+cd server && cargo test    # 79 tests: parts, sim, engine + fold views, sensor, career
+npm test                   # 55 tests: garage builds, profiles, patches, mesh, chronicle
 ```
 
 ## Layout

@@ -84,6 +84,7 @@ async fn serve(cmd_tx: mpsc::Sender<Cmd>, out_tx: broadcast::Sender<Outgoing>) {
         .route("/ws", get(ws_upgrade))
         .route("/career", get(career))
         .route("/replay", get(replay))
+        .route("/analytics", get(analytics))
         .with_state((cmd_tx, out_tx));
 
     let port: u16 = std::env::var("MECH_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3000);
@@ -162,6 +163,10 @@ async fn answer(cmd_tx: mpsc::Sender<Cmd>, q: Query) -> axum::response::Response
 
 async fn career(State((cmd_tx, _)): State<AppState>) -> axum::response::Response {
     answer(cmd_tx, Query::Career).await
+}
+
+async fn analytics(State((cmd_tx, _)): State<AppState>) -> axum::response::Response {
+    answer(cmd_tx, Query::Analytics).await
 }
 
 #[derive(serde::Deserialize)]

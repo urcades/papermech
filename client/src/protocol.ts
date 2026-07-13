@@ -51,7 +51,8 @@ export type ScoreRow = {
   parts_lost: number;
 };
 
-export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[] };
+/** rampage: [player slot, kills within the server's 30s sliding window] */
+export type GameStateView = { scoreboard: ScoreRow[]; kill_feed: Fact[]; rampage: [string, number][] };
 
 /** Initial voxel state, sent once per connection right after welcome. */
 export type TerrainStructView = { id: string; dims: [number, number, number]; missing: string[] };
@@ -64,7 +65,8 @@ export type ServerMsg =
   | { type: "event"; facts: Fact[] }
   | ({ type: "gamestate" } & GameStateView)
   | { type: "reject"; reason: string }
-  | { type: "sensor"; results: SensorHit[] };
+  | { type: "sensor"; results: SensorHit[] }
+  | { type: "obituary"; by_name: string; times: number };
 
 export type InputState = {
   throttle: number;

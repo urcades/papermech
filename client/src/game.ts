@@ -144,6 +144,8 @@ export class Game {
   private activeSlot: 0 | 1 = 0;
   private myWeapons: [string | null, string | null] = [null, null];
   private dash = false;
+  private lastRampage = 0;
+  private lastObituary: { by_name: string; times: number } | null = null;
 
   private hud: HTMLElement;
   private feed: HTMLElement;
@@ -243,6 +245,9 @@ export class Game {
         case "sensor":
           if (this.inventory.visible) this.inventory.setSensorResults(msg.results);
           break;
+        case "obituary":
+          this.lastObituary = { by_name: msg.by_name, times: msg.times };
+          break;
       }
     };
     this.net.onClose = () => this.garage.show("connection lost — refresh to rejoin");
@@ -307,7 +312,12 @@ export class Game {
         }
         this.inventory.hide();
         document.exitPointerLock();
-        setTimeout(() => this.garage.show("MECH DESTROYED — rebuild and redeploy"), 900);
+        setTimeout(() => {
+          const ob = this.lastObituary;
+          const by = ob ? ` by ${ob.by_name}${ob.times > 1 ? ` (${ob.times}× now)` : ""}` : "";
+          this.lastObituary = null;
+          this.garage.show(`MECH DESTROYED${by} — rebuild and redeploy`);
+        }, 900);
       }
     }
     if ("kill" in fact) this.explodeAt(fact.kill.victim, 3);
@@ -315,6 +325,17 @@ export class Game {
     if ("kill" in fact) this.flashFeed(`${fact.kill.killer} destroyed ${fact.kill.victim}`);
     if ("part_destroyed" in fact)
       this.flashFeed(`${fact.part_destroyed.by} blew ${fact.part_destroyed.victim}'s ${fact.part_destroyed.vessel} off`);
+  }
+
+  /** Big center-screen HUD callout (DOUBLE KILL / RAMPAGE), briefly. */
+  private flashCallout(text: string): void {
+    const el = document.createElement("div");
+    el.textContent = text;
+    el.style.cssText =
+      "position:fixed;top:22%;left:50%;transform:translateX(-50%);font:bold 34px monospace;" +
+      "color:#ffd23f;text-shadow:0 0 12px #ff5416;letter-spacing:0.2em;pointer-events:none;z-index:30";
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 2200);
   }
 
   private flashFeed(line: string): void {
@@ -326,6 +347,12 @@ export class Game {
   }
 
   private renderGamestate(gs: GameStateView): void {
+    // rampage: kills within the server's 30s Retain window, per slot
+    const mine = gs.rampage?.find(([p]) => p === this.playerId)?.[1] ?? 0;
+    if (mine >= 2 && mine > this.lastRampage) {
+      this.flashCallout(mine === 2 ? "DOUBLE KILL" : mine === 3 ? "TRIPLE KILL" : "RAMPAGE");
+    }
+    this.lastRampage = mine;
     const rows = gs.scoreboard
       .map((r) => `<tr><td>${r.player}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.damage_dealt}</td><td>${r.parts_lost}</td></tr>`)
       .join("");

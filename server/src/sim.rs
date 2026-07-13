@@ -454,6 +454,14 @@ impl World {
         self.mechs.get(id)
     }
 
+    /// Test-only surgical strike: remove a vessel outright (no facts).
+    #[cfg(test)]
+    pub fn strip_vessel(&mut self, id: &str, vessel: &str) {
+        if let Some(m) = self.mechs.get_mut(id) {
+            m.vessel_hp.remove(vessel);
+        }
+    }
+
     pub fn mechs(&self) -> impl Iterator<Item = &Mech> {
         self.mechs.values()
     }

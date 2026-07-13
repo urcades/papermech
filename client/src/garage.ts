@@ -23,7 +23,7 @@ import { isDeployable } from "./profiles";
 import { BUDGET } from "./protocol";
 import { lifeReport, lifeStates, stepCaption, type LastLife } from "./report";
 
-type CareerRow = { name: string; kills: number; deaths: number; damage_dealt: number; parts_lost: number };
+type CareerRow = { name: string; kills: number; deaths: number; damage_dealt: number; parts_lost: number; nemesis: string | null };
 
 const CHASSIS_BLURB: Record<ChassisKind, string> = {
   biped: "fast · strafe · boost-dash · 2 legs",
@@ -70,10 +70,10 @@ export class Garage {
     if (!host || !this.career || this.career.length === 0) return;
     const rows = this.career
       .slice(0, 5)
-      .map((r) => `<tr><td>${r.name}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.damage_dealt}</td></tr>`)
+      .map((r) => `<tr><td>${r.name}</td><td>${r.kills}</td><td>${r.deaths}</td><td>${r.damage_dealt}</td><td>${r.nemesis ?? "—"}</td></tr>`)
       .join("");
     host.innerHTML = `<h2>career · all-time</h2>
-      <table><tr><th>pilot</th><th>K</th><th>D</th><th>dmg</th></tr>${rows}</table>`;
+      <table><tr><th>pilot</th><th>K</th><th>D</th><th>dmg</th><th>nemesis</th></tr>${rows}</table>`;
   }
 
   hide(): void {
