@@ -323,6 +323,24 @@ DESTROYED"). A scrubber replays the life with `applyPatch` — drag it to
 watch your paperdoll diagram lose and regrow parts step by step, each step
 captioned from its patch. Change itself, shown to the player as data.
 
+## Sound & combat tells
+
+All audio is **procedural** — no assets, one lazily-created WebAudio context
+(`client/src/audio.ts`), everything synthesized from oscillators and noise
+buffers with short envelopes, lowpassed for the PS1 muffle. Distinct voices
+for mg/smg ticks, the cannon thump, rocket whoosh + boom, the laser charge
+whine (pitch keyed to charge) and zap, blade sweep, aegis chord, jet rumble,
+jump/landing thuds (impact-scaled), death crunch, salvage blip, and quiet UI
+ticks. Spatialization is cheap and period-correct: gain by 1/distance from
+the camera plus a simple stereo pan by horizontal angle. A small **SND**
+slider (bottom-right) persists volume in localStorage.
+
+The wire data the HUD already carried now shows on enemy mechs as **combat
+tells**: a growing, reddening glow on a charging laser arm (plus the whine,
+distance-scaled) — the crucial duel tell; a red flicker and smoke trickle on
+a burnt-out thruster pack (`jet_locked` — an enemy that can't fly is an
+opportunity); and dim floating nameplates that fade out beyond 60 u.
+
 ## Tests
 
 ```sh
