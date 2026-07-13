@@ -4,10 +4,12 @@ import type { Body } from "paperdoll";
 
 import { validateBody } from "./mech";
 import {
+  CASCADE_FEED_MIN,
   TerrainMirror,
   allVoxelIds,
   buildTerrainBody,
   cellSize,
+  groupTerrainFacts,
   isDestructible,
   structureDims,
   terrainToPatch,
@@ -101,5 +103,25 @@ describe("papermold standing judgment flips", () => {
     m.applyFact(destroyed("wall-0", "vx-0-0-0"));
     expect(m.isStanding()).toBe(false);
     expect(m.state()).toBe("destroyed");
+  });
+});
+
+describe("collapse cascade batching", () => {
+  test("groups one Event message's terrain facts by structure", () => {
+    const facts: Fact[] = [
+      destroyed("bldg-1", "vx-0-0-0"),
+      { spawn: { event_id: 2, player: "a", at_ms: 0 } },
+      ...Array.from({ length: 9 }, (_, j) => destroyed("bldg-1", voxelId(0, j + 1, 0))),
+      destroyed("bldg-2", "vx-3-0-3"),
+    ];
+    const groups = groupTerrainFacts(facts);
+    expect(groups.get("bldg-1")?.length).toBe(10);
+    expect(groups.get("bldg-2")).toEqual(["vx-3-0-3"]);
+    // bldg-1 crosses the collapse feed threshold; bldg-2 does not
+    expect((groups.get("bldg-1")?.length ?? 0) >= CASCADE_FEED_MIN).toBe(true);
+    expect((groups.get("bldg-2")?.length ?? 0) >= CASCADE_FEED_MIN).toBe(false);
+    // mid-tier buildings (hy up to 14) are now destructible
+    expect(isDestructible([14, 11, 14, 5, 11, 5])).toBe(true);
+    expect(isDestructible([-14, 14, 14, 5, 14, 5])).toBe(true);
   });
 });

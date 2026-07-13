@@ -6,12 +6,13 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
-    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, DASH_COOLDOWN_MS, DASH_IMPULSE,
+    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, COLLAPSE_CAP, CRUSH_CAP_PER_CASCADE,
+    CRUSH_DMG_PER_VOXEL, CRUSH_RADIUS, DASH_COOLDOWN_MS, DASH_IMPULSE,
     DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, GRAVITY, InputState,
     JET_ACCEL, JET_DRAIN, JET_MAX_RISE, INPUT_STALE_MS, JET_RECOVER, JUMP_IMPULSE,
     LASER_CHARGE_MAX_MS, LASER_DRAIN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE,
-    STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE,
-    WEAPON_VESSEL_HP,
+    STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TERRAIN_SALVAGE_EVERY, TracerView, Vec3,
+    VOXEL_HP, VOXEL_SIZE, WEAPON_VESSEL_HP,
 };
 use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
@@ -287,6 +288,8 @@ pub struct VoxelStructure {
     pub cell: Vec3,
     /// HP per voxel, indexed i + dims[0]*(j + dims[1]*k)
     pub hp: Vec<i64>,
+    /// Lifetime count of voxels destroyed here (drives the salvage cadence).
+    pub destroyed: u64,
 }
 
 impl VoxelStructure {
@@ -301,7 +304,53 @@ impl VoxelStructure {
             hz * 2.0 / dims[2] as f64,
         );
         let hp = vec![VOXEL_HP; dims[0] * dims[1] * dims[2]];
-        VoxelStructure { id, bounds, dims, cell, hp }
+        VoxelStructure { id, bounds, dims, cell, hp, destroyed: 0 }
+    }
+
+    /// Live voxels NOT flood-fill-connected (6-face adjacency) to the ground
+    /// layer (j == 0). Elevated structures (catwalk decks, min.y > 0) are
+    /// exempt: they are thin one-layer decks that already fall-through when
+    /// shot, so they never collapse structurally. Deterministic.
+    pub fn unsupported(&self) -> Vec<[usize; 3]> {
+        if self.bounds.min.y > 0.01 {
+            return Vec::new(); // elevated deck: exempt from collapse
+        }
+        let [nx, ny, nz] = self.dims;
+        let mut supported = vec![false; nx * ny * nz];
+        let mut queue: Vec<[usize; 3]> = Vec::new();
+        for k in 0..nz {
+            for i in 0..nx {
+                if self.live(i, 0, k) {
+                    supported[self.idx(i, 0, k)] = true;
+                    queue.push([i, 0, k]);
+                }
+            }
+        }
+        while let Some([i, j, k]) = queue.pop() {
+            let mut visit = |i: usize, j: usize, k: usize| {
+                if self.live(i, j, k) && !supported[self.idx(i, j, k)] {
+                    supported[self.idx(i, j, k)] = true;
+                    queue.push([i, j, k]);
+                }
+            };
+            if i > 0 { visit(i - 1, j, k); }
+            if i + 1 < nx { visit(i + 1, j, k); }
+            if j > 0 { visit(i, j - 1, k); }
+            if j + 1 < ny { visit(i, j + 1, k); }
+            if k > 0 { visit(i, j, k - 1); }
+            if k + 1 < nz { visit(i, j, k + 1); }
+        }
+        let mut out = Vec::new();
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if self.live(i, j, k) && !supported[self.idx(i, j, k)] {
+                        out.push([i, j, k]);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn idx(&self, i: usize, j: usize, k: usize) -> usize {
@@ -1221,6 +1270,10 @@ impl World {
         now_ms: u64,
         facts: &mut Vec<Fact>,
     ) {
+        // structures that lost a voxel this pass -> the player whose shot
+        // most recently triggered it (attribution for the collapse cascade)
+        let mut touched: BTreeMap<usize, String> = BTreeMap::new();
+        let mut salvage: Vec<(u64, Vec3)> = Vec::new(); // (cadence count, spot)
         for (shooter, si, [i, j, k], amount) in terrain_hits {
             let idx = self.structures[si].idx(i, j, k);
             let hp = &mut self.structures[si].hp[idx];
@@ -1235,10 +1288,96 @@ impl World {
                     event_id,
                     structure: self.structures[si].id.clone(),
                     voxel: VoxelStructure::voxel_id([i, j, k]),
-                    by: shooter,
+                    by: shooter.clone(),
                     at_ms: now_ms,
                 });
+                Self::note_voxel_destroyed(&mut self.structures[si], [i, j, k], &mut salvage);
+                touched.insert(si, shooter);
             }
+        }
+
+        // ---- support collapse: unsupported voxels fall (per touched structure)
+        let mut crush: Vec<(String, String, String, i64)> = Vec::new();
+        for (si, shooter) in touched {
+            let mut fallen = self.structures[si].unsupported();
+            // largest-first by height: if more than the cap would fall,
+            // collapse the highest COLLAPSE_CAP (demo cap; see README)
+            fallen.sort_by(|a, b| b[1].cmp(&a[1]).then(a[2].cmp(&b[2])).then(a[0].cmp(&b[0])));
+            fallen.truncate(COLLAPSE_CAP);
+            // falling-debris crush: 25 per voxel passing through a mech
+            // below it, capped per mech per cascade, on its topmost vessel
+            let mut crushed: BTreeMap<String, i64> = BTreeMap::new();
+            for &v in &fallen {
+                let [i, j, k] = v;
+                let idx = self.structures[si].idx(i, j, k);
+                self.structures[si].hp[idx] = 0;
+                let event_id = self.next_fact_id();
+                facts.push(Fact::TerrainDestroyed {
+                    event_id,
+                    structure: self.structures[si].id.clone(),
+                    voxel: VoxelStructure::voxel_id(v),
+                    by: shooter.clone(),
+                    at_ms: now_ms,
+                });
+                Self::note_voxel_destroyed(&mut self.structures[si], v, &mut salvage);
+                let vb = self.structures[si].voxel_aabb(i, j, k);
+                let c = vb.center();
+                for m in self.mechs.values() {
+                    if !m.alive {
+                        continue;
+                    }
+                    let under = (m.pos.x - c.x).abs() <= CRUSH_RADIUS
+                        && (m.pos.z - c.z).abs() <= CRUSH_RADIUS
+                        && m.pos.y < vb.min.y;
+                    if under {
+                        *crushed.entry(m.id.clone()).or_insert(0) += CRUSH_DMG_PER_VOXEL;
+                    }
+                }
+            }
+            for (victim, dmg) in crushed {
+                let dmg = dmg.min(CRUSH_CAP_PER_CASCADE);
+                // the debris lands on the victim's topmost vessel (stomp rule)
+                let m = &self.mechs[&victim];
+                if let Some(vessel) = m
+                    .vessel_hp
+                    .keys()
+                    .max_by(|a, b| {
+                        let ya = m.vessel_aabb(a).max.y;
+                        let yb = m.vessel_aabb(b).max.y;
+                        ya.partial_cmp(&yb).unwrap()
+                    })
+                    .cloned()
+                {
+                    crush.push((shooter.clone(), victim, vessel, dmg));
+                }
+            }
+        }
+        self.apply_damage(crush, now_ms, facts);
+
+        // ---- rubble sheds salvage on a fixed, deterministic cadence
+        for (count, spot) in salvage {
+            let n = count / TERRAIN_SALVAGE_EVERY; // 1st, 2nd, ... drop
+            let kind = match (n - 1) % 4 {
+                0 | 2 => PartKind::Plate,
+                1 => PartKind::AmmoCrate,
+                _ => PartKind::Battery,
+            };
+            let idx = self.next_part_id as usize;
+            self.drop_part(kind, spot, idx);
+        }
+    }
+
+    /// Bump a structure's destroyed-voxel count; every TERRAIN_SALVAGE_EVERY-th
+    /// loss queues a salvage drop at the voxel's ground position.
+    fn note_voxel_destroyed(
+        s: &mut VoxelStructure,
+        v: [usize; 3],
+        salvage: &mut Vec<(u64, Vec3)>,
+    ) {
+        s.destroyed += 1;
+        if s.destroyed % TERRAIN_SALVAGE_EVERY == 0 {
+            let c = s.voxel_aabb(v[0], v[1], v[2]).center();
+            salvage.push((s.destroyed, Vec3::new(c.x, 0.0, c.z)));
         }
     }
 
@@ -2011,7 +2150,14 @@ mod tests {
         let (stat, structs) = split_city();
         assert_eq!(stat.len() + structs.len(), CITY.len());
         assert!(structs.iter().any(|s| s.id == "bldg-28"), "catwalks are destructible");
-        assert!(structs.len() >= 13 && structs.len() <= 20, "got {}", structs.len());
+        // DESTRUCTIBLE_MAX_HY = 14: mid-tier buildings (up to 28u tall) voxelize too
+        assert!(structs.len() >= 20 && structs.len() <= 26, "got {}", structs.len());
+        assert!(structs.iter().any(|s| s.id == "bldg-1"), "hy=14 building voxelizes");
+        // voxel budgets stay sane at 2u cells (largest is 5x14x5 = 350)
+        for s in &structs {
+            let n = s.dims[0] * s.dims[1] * s.dims[2];
+            assert!(n <= 900, "{} has {n} voxels — needs coarser cells", s.id);
+        }
     }
 
     #[test]
@@ -2126,6 +2272,137 @@ mod tests {
             tick(&mut w, "a", input(0.0, 0.0));
         }
         assert_eq!(w.mech("a").unwrap().pos.y, 0.0, "must fall through the hole");
+    }
+
+    // ---- support collapse, crush, terrain salvage ----------------------------
+
+    /// Ground-standing 1x4x1 column ahead of the origin: x,z single cell,
+    /// four 2u layers (y 0..8). Ids vx-0-{0..3}-0.
+    fn column() -> VoxelStructure {
+        VoxelStructure::from_city_tuple("col".into(), (0.0, 4.0, 3.0, 1.0, 4.0, 1.0))
+    }
+
+    fn count_terrain(facts: &[crate::model::Fact]) -> usize {
+        facts.iter().filter(|f| matches!(f, crate::model::Fact::TerrainDestroyed { .. })).count()
+    }
+
+    #[test]
+    fn shooting_out_the_base_collapses_the_column_above() {
+        let mut w = World::with_structures(vec![], vec![column()]);
+        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        // aim down at the base voxel center (y=1) from the eye (y=3)
+        let pitch = (-(3.0 - 1.0) / 3.0f64).atan();
+        let facts = fire_once(&mut w, "a", pitch);
+        // base destroyed + 3 unsupported voxels above collapse, all credited to a
+        assert_eq!(count_terrain(&facts), 4, "{facts:?}");
+        assert!(facts.iter().all(|f| match f {
+            crate::model::Fact::TerrainDestroyed { by, structure, .. } => by == "a" && structure == "col",
+            _ => true,
+        }));
+        for j in 0..4 {
+            assert!(!w.structures[0].live(0, j, 0), "vx-0-{j}-0 must be gone");
+        }
+        // nothing blocks any more: walk straight through
+        for _ in 0..30 {
+            tick(&mut w, "a", input(1.0, 0.0));
+        }
+        assert!(w.mech("a").unwrap().pos.z > 4.0, "z = {}", w.mech("a").unwrap().pos.z);
+    }
+
+    #[test]
+    fn collapse_cascade_caps_at_forty_highest_first() {
+        // 5x5x5 slab; keep exactly one ground voxel, then blow it out:
+        // 100 elevated voxels lose support but only the highest 40 fall.
+        let slab = VoxelStructure::from_city_tuple("slab".into(), (0.0, 5.0, 10.0, 5.0, 5.0, 5.0));
+        let mut w = World::with_structures(vec![], vec![slab]);
+        for k in 0..5 {
+            for i in 0..5 {
+                if (i, k) != (2, 2) {
+                    let idx = w.structures[0].idx(i, 0, k);
+                    w.structures[0].hp[idx] = 0; // silent pre-carving, no facts
+                }
+            }
+        }
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut facts = Vec::new();
+        w.apply_terrain_damage(vec![("a".into(), 0, [2, 0, 2], 999)], 0, &mut facts);
+        // 1 direct + 40 capped collapse
+        assert_eq!(count_terrain(&facts), 1 + COLLAPSE_CAP, "{}", facts.len());
+        // highest-first: both top layers (j=4, j=3: 50 voxels) supply the 40;
+        // nothing at j <= 2 collapsed beyond the direct hit
+        let live_j = |w: &World, j: usize| (0..5).flat_map(|k| (0..5).map(move |i| (i, k)))
+            .filter(|&(i, k)| w.structures[0].live(i, j, k)).count();
+        assert_eq!(live_j(&w, 4) + live_j(&w, 3), 50 - COLLAPSE_CAP);
+        assert_eq!(live_j(&w, 2), 25, "j=2 layer untouched by the capped cascade");
+    }
+
+    #[test]
+    fn falling_debris_crushes_the_mech_underneath_not_beside() {
+        // 6-layer column: base shot out -> 5 voxels fall through the mech below
+        let tall = VoxelStructure::from_city_tuple("tall".into(), (0.0, 6.0, 3.0, 1.0, 6.0, 1.0));
+        let mut w = World::with_structures(vec![], vec![tall]);
+        spawn(&mut w, "a", "biped", &["cannon"], (10.0, 0.0));
+        spawn(&mut w, "b", "biped", &[], (0.0, 3.0)); // under the column
+        spawn(&mut w, "c", "biped", &[], (5.0, 3.0)); // beside it
+        let head_before: i64 = w.mech("b").unwrap().vessel_hp.values().sum();
+        let mut facts = Vec::new();
+        w.apply_terrain_damage(vec![("a".into(), 0, [0, 0, 0], 999)], 0, &mut facts);
+        assert_eq!(count_terrain(&facts), 6);
+        // 5 falling voxels x 25 = 125, capped at 100, attributed to a
+        let crush: i64 = facts.iter().filter_map(|f| match f {
+            crate::model::Fact::Damage { shooter, victim, amount, .. }
+                if shooter == "a" && victim == "b" => Some(*amount),
+            _ => None,
+        }).sum();
+        assert_eq!(crush, CRUSH_CAP_PER_CASCADE);
+        let head_after: i64 = w.mech("b").unwrap().vessel_hp.values().sum();
+        assert_eq!(head_before - head_after, CRUSH_CAP_PER_CASCADE);
+        assert!(
+            !facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, .. } if victim == "c")),
+            "mech beside the fall must be untouched: {facts:?}"
+        );
+    }
+
+    #[test]
+    fn terrain_sheds_salvage_every_sixth_voxel_in_a_fixed_cycle() {
+        // 5x2x5 slab; peel voxels off the TOP layer one at a time so no
+        // collapse interferes with the cadence count
+        let slab = VoxelStructure::from_city_tuple("slab".into(), (0.0, 2.0, 10.0, 5.0, 2.0, 5.0));
+        let mut w = World::with_structures(vec![], vec![slab]);
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut destroyed = 0;
+        'outer: for k in 0..5 {
+            for i in 0..5 {
+                let mut facts = Vec::new();
+                w.apply_terrain_damage(vec![("a".into(), 0, [i, 1, k], 999)], 0, &mut facts);
+                destroyed += 1;
+                if destroyed == 12 {
+                    break 'outer;
+                }
+            }
+        }
+        let kinds: Vec<PartKind> = w.dropped_parts().map(|p| p.kind).collect();
+        assert_eq!(kinds, vec![PartKind::Plate, PartKind::AmmoCrate], "6th -> plate, 12th -> ammo");
+        // deterministic cycle continues: 18th -> plate, 24th -> battery
+        for n in 12..24 {
+            let (i, k) = ((n - 10) % 5, (n - 10) / 5 + 2);
+            let mut facts = Vec::new();
+            w.apply_terrain_damage(vec![("a".into(), 0, [i, 1, k], 999)], 0, &mut facts);
+        }
+        let kinds: Vec<PartKind> = w.dropped_parts().map(|p| p.kind).collect();
+        assert_eq!(kinds, vec![PartKind::Plate, PartKind::AmmoCrate, PartKind::Plate, PartKind::Battery]);
+    }
+
+    #[test]
+    fn elevated_catwalk_decks_never_collapse() {
+        // one-layer deck at y 20..21: blow out a middle voxel; neighbors stand
+        let deck = VoxelStructure::from_city_tuple("deck".into(), (0.0, 20.5, 0.0, 2.0, 0.5, 2.0));
+        let mut w = World::with_structures(vec![], vec![deck]);
+        spawn(&mut w, "a", "biped", &[], (30.0, 30.0));
+        let mut facts = Vec::new();
+        w.apply_terrain_damage(vec![("a".into(), 0, [0, 0, 0], 999)], 0, &mut facts);
+        assert_eq!(count_terrain(&facts), 1, "no cascade on an elevated deck: {facts:?}");
+        assert!(w.structures[0].live(1, 0, 0) && w.structures[0].live(0, 0, 1) && w.structures[0].live(1, 0, 1));
     }
 
     #[test]

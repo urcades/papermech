@@ -240,3 +240,43 @@ Damage facts are not indexed (20 Hz spam); Kill/PartDestroyed/Salvaged/
 Spawn/Despawn are. The index is server-lifetime-only and re-seeded from the
 fold `facts_log` bag on startup, so durability stays fold's job. Empty
 index or blank query degrade to an empty result set.
+
+---
+
+## Addendum: deeper environmental destruction (feat/deep-destruction)
+
+Extends the destructible-terrain design with structural consequences. All
+server-side, deterministic (no RNG), wire-compatible (no new fact variants —
+collapse reuses `TerrainDestroyed`, crush reuses `Damage`, salvage drops are
+snapshot state).
+
+1. **Support collapse** — after any voxel destruction in a ground-standing
+   structure (`bounds.min.y == 0`), flood-fill support from the bottom layer
+   (j == 0) over 6-face adjacency among live voxels
+   (`VoxelStructure::unsupported`). Unsupported voxels are zeroed and each
+   emits `TerrainDestroyed` with `by` = the shooter whose hit triggered the
+   check. Cascade cap: 40 voxels per cascade, highest (largest j) first — a
+   demo cap to bound fact bursts; the remainder falls on the next trigger.
+   Elevated one-layer catwalk decks (`min.y > 0`) are exempt from collapse.
+
+2. **Falling-debris crush** — each fallen voxel deals 25 to every alive mech
+   with |dx| ≤ 1.4 and |dz| ≤ 1.4 of its center and pos.y below the voxel's
+   bottom; per-mech total capped at 100 per cascade; applied to the mech's
+   topmost vessel (stomp targeting) via the normal `apply_damage` path,
+   attributed to the triggering shooter.
+
+3. **Terrain salvage cadence** — each structure counts lifetime destroyed
+   voxels (`destroyed` field, server-only); every 6th loss drops a part at
+   the voxel's ground position through `drop_part`, cycling
+   plate → ammo crate → plate → battery. No RNG.
+
+4. **Broader destructibility** — `DESTRUCTIBLE_MAX_HY` 9.0 → 14.0; largest
+   resulting grid is 5×14×5 = 350 voxels (< ~900 budget), so 2u cells remain
+   uniform and no per-structure cell sizing was needed.
+
+5. **Client** — `groupTerrainFacts` batches one event message's terrain facts
+   per structure; a ≥2-voxel burst renders as falling debris
+   (`Fx.debrisFall`: ~0.7s gravity tween, smoke on ground impact), ≥8 voxels
+   (`CASCADE_FEED_MIN`) adds the "part of bldg-N collapsed" feed line. The
+   TerrainMirror/papermold relay is unchanged: every removal is still an
+   ordinary `TerrainDestroyed` fact.

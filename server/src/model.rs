@@ -59,7 +59,18 @@ pub const AMMO_CRATE_REFILL: f64 = 0.4; // fraction of max restored
 // gameplay anchors).
 pub const VOXEL_SIZE: f64 = 2.0;
 pub const VOXEL_HP: i64 = 60;
-pub const DESTRUCTIBLE_MAX_HY: f64 = 9.0;
+pub const DESTRUCTIBLE_MAX_HY: f64 = 14.0;
+
+// Structural collapse: after any voxel loss, unsupported voxels (not
+// flood-fill-connected to the ground layer) fall too. One cascade emits at
+// most COLLAPSE_CAP facts (demo cap — highest voxels fall first). Falling
+// columns crush mechs underneath, and rubble sheds salvage on a fixed cadence.
+pub const COLLAPSE_CAP: usize = 40;
+pub const CRUSH_DMG_PER_VOXEL: i64 = 25;
+pub const CRUSH_CAP_PER_CASCADE: i64 = 100;
+pub const CRUSH_RADIUS: f64 = 1.4;
+/// Every Nth voxel destroyed in a structure drops salvage at its base.
+pub const TERRAIN_SALVAGE_EVERY: u64 = 6;
 
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding

@@ -13,7 +13,7 @@ import { Inventory } from "./inventory";
 import { Net } from "./net";
 import { salvageableIds } from "./salvage";
 import { statusLines } from "./profiles";
-import { TerrainMirror, cellSize, isDestructible, structureDims, voxelCenter, voxelId, type CityTuple } from "./terrain";
+import { CASCADE_FEED_MIN, TerrainMirror, cellSize, groupTerrainFacts, isDestructible, structureDims, voxelCenter, voxelId, type CityTuple } from "./terrain";
 import type { Fact, GameStateView, InputState, MechView, Snapshot, TerrainStructView } from "./protocol";
 
 const ARENA_HALF = 60;
@@ -234,9 +234,17 @@ export class Game {
         case "terrain":
           this.applyTerrainSummary(msg.structures);
           break;
-        case "event":
+        case "event": {
+          // terrain facts arriving in a burst for one structure = a collapse
+          // cascade: render those voxels as falling debris + a feed line
+          this.cascades = groupTerrainFacts(msg.facts);
+          for (const [sid, voxels] of this.cascades) {
+            if (voxels.length >= CASCADE_FEED_MIN) this.flashFeed(`part of ${sid} collapsed`);
+          }
           for (const f of msg.facts) this.onFact(f);
+          this.cascades = null;
           break;
+        }
         case "gamestate":
           this.renderGamestate(msg);
           break;
@@ -515,6 +523,9 @@ export class Game {
    * same paperfold deleteVessel patch (TerrainMirror), the instance
    * disappears, and papermold re-judges "standing".
    */
+  /** Terrain cascade grouping for the Event message being processed, if any. */
+  private cascades: Map<string, string[]> | null = null;
+
   private removeTerrainVoxel(structureId: string, voxel: string, fx: boolean): void {
     const t = this.terrain.get(structureId);
     if (!t) return;
@@ -530,8 +541,15 @@ export class Game {
       if (m) {
         const c = voxelCenter(t.tuple, +m[1], +m[2], +m[3]);
         const at = new THREE.Vector3(c.x, c.y, c.z);
-        this.fx.explosion(at, 0.8);
-        this.fx.smokePuff(at, 0.6);
+        // multi-voxel bursts read as structural collapse: the voxels FALL
+        // (brief gravity tween + ground smoke) instead of exploding in place
+        const cascade = (this.cascades?.get(structureId)?.length ?? 0) >= 2;
+        if (cascade) {
+          this.fx.debrisFall(at, Math.min(cellSize(t.tuple)[0], 2) * 0.8);
+        } else {
+          this.fx.explosion(at, 0.8);
+          this.fx.smokePuff(at, 0.6);
+        }
       }
       if (wasStanding && !t.mirror.isStanding()) this.flashFeed(`${structureId} leveled`);
     }

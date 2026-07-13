@@ -147,12 +147,37 @@ paperchain scene: `salvageable-by` relations with a `fromMax: 1` law.
 
 ## Destructible terrain
 
-The lower/mid buildings and all three catwalks are destructible; the
-tallest towers are permanent gameplay anchors. Destructible structures
-voxelize on a ~2u grid (60 HP per voxel). Hitscan, lasers and rockets
-(direct + splash) chew through them; a voxel at 0 HP stops blocking
-movement, ground support and rays — shoot a hole in a wall and walk
-through it, blow out a catwalk under an enemy and they fall.
+The low **and mid-tier** buildings (half-height ≤ 14, i.e. up to 28u tall)
+and all three catwalks are destructible; the tallest towers are permanent
+gameplay anchors. Destructible structures voxelize on a ~2u grid (60 HP
+per voxel; the largest grid is 5×14×5 = 350 voxels, comfortably under the
+~900-voxel budget, so no coarser per-structure cell sizing is needed).
+Hitscan, lasers and rockets (direct + splash) chew through them; a voxel
+at 0 HP stops blocking movement, ground support and rays — shoot a hole
+in a wall and walk through it, blow out a catwalk under an enemy and they
+fall.
+
+**Structural collapse.** After any voxel loss in a ground-standing
+building, the server flood-fills support from the bottom layer (6-face
+adjacency): every remaining voxel not connected to the ground **falls** —
+shoot out a building's base and the column above comes down, each fallen
+voxel emitting its own `TerrainDestroyed` fact attributed to the shooter
+whose hit triggered the check. A single cascade is capped at 40 voxels
+(highest-first) — a demo cap to bound fact bursts; overhang beyond the
+cap stays until a later hit re-triggers the check. Elevated one-layer
+catwalk decks are exempt (they already drop you through holes when shot).
+
+**Falling debris crushes.** Each falling voxel deals 25 crush damage to
+any mech directly underneath it (within 1.4u on x/z, below the voxel's
+bottom), capped at 100 per mech per cascade, landing on the topmost
+vessel (the stomp rule) and attributed to the triggering shooter via
+ordinary `Damage` facts. Deterministic — no RNG anywhere in the sim.
+
+**Rubble sheds salvage.** Every 6th voxel destroyed in a structure
+(lifetime count, collapse included) drops salvage at that voxel's ground
+position on a fixed cycle: plate → ammo crate → plate → battery → repeat.
+Same `DroppedPart` machinery as mech wreckage (120s TTL, walk up and
+claim it).
 
 Terrain rides the same relay as mech damage: the server counts voxel HP
 and emits `TerrainDestroyed` facts through the fold stream; each client
@@ -161,7 +186,13 @@ and derives the same deterministic paperfold `deleteVessel` patch
 (`terrain.ts`); papermold judges a per-structure `standing` profile —
 "intact / breached / destroyed" are conformance flips. Joining clients
 get a one-shot `terrain` message (structure ids + dims + missing voxels)
-right after `welcome`, then stay in sync on facts alone.
+right after `welcome`, then stay in sync on facts alone. Client-side, a
+burst of `TerrainDestroyed` facts for one structure inside a single event
+message is recognized as a cascade (`groupTerrainFacts` in `terrain.ts`):
+those voxels animate as falling debris (a brief gravity tween, then
+ground smoke) instead of exploding in place, and 8+ voxels post
+"part of bldg-N collapsed" to the feed.
+
 ## Sensor terminal
 
 The Tab overlay carries a **SENSOR** section: type a natural-language query
@@ -186,8 +217,8 @@ captioned from its patch. Change itself, shown to the player as data.
 ## Tests
 
 ```sh
-cd server && cargo test    # 61 tests: parts, sim, engine + fold views, terrain
-npm test                   # 42 tests: garage builds, profiles, patches, mesh, terrain
+cd server && cargo test    # 76 tests: parts, sim, engine + fold views, terrain, collapse
+npm test                   # 56 tests: garage builds, profiles, patches, mesh, terrain
 cd server && cargo test    # 58 tests: parts, sim, engine + fold views, persistence, career
 npm test                   # 41 tests: garage builds, profiles, patches, mesh, chronicle
 cd server && cargo test    # 60 tests: parts, sim, engine + fold views, sensor

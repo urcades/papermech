@@ -16,7 +16,28 @@ import type { Fact } from "./protocol";
 
 // Mirrors server model.rs — keep in sync.
 export const VOXEL_SIZE = 2;
-export const DESTRUCTIBLE_MAX_HY = 9;
+export const DESTRUCTIBLE_MAX_HY = 14;
+
+/** A burst of this many voxel losses in one structure reads as a collapse. */
+export const CASCADE_FEED_MIN = 8;
+
+/**
+ * Group one Event message's terrain facts by structure. A structure losing
+ * several voxels in the same message is a collapse cascade (the server's
+ * support check fells them in one tick): the renderer animates those as
+ * falling debris and, at CASCADE_FEED_MIN+, posts a feed line.
+ */
+export function groupTerrainFacts(facts: Fact[]): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const f of facts) {
+    if (!("terrain_destroyed" in f)) continue;
+    const { structure, voxel } = f.terrain_destroyed;
+    const list = out.get(structure) ?? [];
+    list.push(voxel);
+    out.set(structure, list);
+  }
+  return out;
+}
 
 /** One CITY row: (x, y-center, z, hx, hy, hz). */
 export type CityTuple = [number, number, number, number, number, number];

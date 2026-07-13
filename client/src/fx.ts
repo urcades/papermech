@@ -105,6 +105,21 @@ export class Fx {
     });
   }
 
+  /**
+   * A collapsing terrain voxel: a masonry-colored box falls under gravity
+   * for ~0.7s, then a smoke puff marks the ground impact.
+   */
+  debrisFall(at: THREE.Vector3, size = 1.4): void {
+    this.spawnBox(at, size, 0x5a4f68, 700, {
+      basic: false,
+      vel: new THREE.Vector3((Math.random() - 0.5) * 1.2, -1.5, (Math.random() - 0.5) * 1.2),
+      grav: 34,
+      spin: new THREE.Vector3(2 + Math.random() * 2, 3, 1.5),
+    });
+    const ground = new THREE.Vector3(at.x, 0.5, at.z);
+    setTimeout(() => this.smokePuff(ground, 0.7), 700);
+  }
+
   /** Cyan arcs snapping off a badly damaged vessel. */
   crackle(at: THREE.Vector3): void {
     for (let i = 0; i < 3; i++) {
