@@ -44,6 +44,18 @@ function buildBody(chassis, weapon1, weapon2, includeHeadPack = false) {
           left: { vessel: "arm-l", side: "right" },
           bottom: { vessel: "hips", side: "top" },
         },
+        contains: [
+          {
+            kind: "crew", type: "pilot", id: "pilot",
+            body: {
+              root: "pilot",
+              vessels: {
+                pilot: { ports: { top: { vessel: "life-support", side: "bottom" } } },
+                "life-support": { ports: { bottom: { vessel: "pilot", side: "top" } } },
+              },
+            },
+          },
+        ],
       },
       "arm-l": {
         ports: { right: { vessel: "core", side: "left" } },
