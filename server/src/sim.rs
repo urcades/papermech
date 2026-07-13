@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::model::{
     AEGIS_COST, AEGIS_MS, AMMO_CRATE_REFILL, ARENA_HALF, ARMOR_MAX_PER_VESSEL, ARMOR_PLATE_HP,
-    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, COLLAPSE_CAP, CRUSH_CAP_PER_CASCADE, CRUSH_DMG_PER_VOXEL, CRUSH_RADIUS, DASH_COOLDOWN_MS, DASH_IMPULSE, DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, FUEL_IGNITE_CORE, FUEL_IGNITE_PACK, FUEL_JET_FACTOR, FUEL_LEAK_DRAIN, FUEL_LEAK_HP, GRAVITY, INPUT_STALE_MS, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, OVERSHIELD_DELAY_MS, OVERSHIELD_MAX, OVERSHIELD_REGEN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TERRAIN_SALVAGE_EVERY, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE, WEAPON_VESSEL_HP,
+    BLADE_ARC_DEG, BLADE_COST, BLADE_RANGE, CEILING, COLLAPSE_CAP, CRUSH_CAP_PER_CASCADE, CRUSH_DMG_PER_VOXEL, CRUSH_RADIUS, DASH_COOLDOWN_MS, DESTRUCTIBLE_MAX_HY, ENERGY_CAP, ENERGY_PER_MODULE, ENERGY_REGEN, Fact, FUEL_IGNITE_CORE, FUEL_IGNITE_PACK, FUEL_JET_FACTOR, FUEL_LEAK_DRAIN, FUEL_LEAK_HP, GRAVITY, HYPER_BURST_COOLDOWN_MS, HYPER_BURST_COST, HYPER_BURST_DECAY, HYPER_BURST_MULT, INPUT_STALE_MS, InputState, JET_ACCEL, JET_DRAIN, JET_MAX_RISE, JET_RECOVER, JUMP_IMPULSE, LASER_CHARGE_MAX_MS, LASER_DRAIN, OVERSHIELD_DELAY_MS, OVERSHIELD_MAX, OVERSHIELD_REGEN, PART_TTL_MS, POWER_MODULE_SPEED_PENALTY, SALVAGE_RANGE, STOMP_DMG_PER_SPEED, STOMP_MIN_SPEED, STOMP_RADIUS, TERRAIN_SALVAGE_EVERY, TracerView, Vec3, VOXEL_HP, VOXEL_SIZE, WEAPON_VESSEL_HP,
 };
 use crate::parts::{ARM_SLOTS, WeaponClass, WeaponKind};
 use crate::parts::MechSpec;
@@ -115,9 +115,16 @@ pub struct Mech {
     /// Latched jump edge: input packets outpace sim ticks, so a one-packet
     /// jump press must survive until the next tick evaluates it.
     jump_latch: bool,
+    /// Latched hyper-burst edge — same 60Hz-input-vs-20Hz-sim rationale.
+    burst_latch: bool,
     dash_vel: Vec3,
+    burst_vel: Vec3,
     next_dash_ms: u64,
+    next_burst_ms: u64,
     next_fire_ms: [u64; 2],
+    /// Salvaged battery packs bolted on mid-match: heavy, like garage
+    /// power modules, so each one costs the same 0.5 u/s of top speed.
+    battery_modules: u32,
 }
 
 impl Mech {
@@ -127,7 +134,7 @@ impl Mech {
 
     pub fn current_speed(&self) -> f64 {
         (self.spec.chassis.speed(&self.alive_vessels())
-            - self.spec.power_modules as f64 * POWER_MODULE_SPEED_PENALTY)
+            - (self.spec.power_modules + self.battery_modules) as f64 * POWER_MODULE_SPEED_PENALTY)
             .max(1.0)
     }
 
@@ -147,6 +154,16 @@ impl Mech {
 
     pub fn dash_vel_magnitude(&self) -> f64 {
         self.dash_vel.len()
+    }
+
+    pub fn burst_vel_magnitude(&self) -> f64 {
+        self.burst_vel.len()
+    }
+
+    /// True horizontal velocity including dash and hyper-burst components —
+    /// what snapshots report, so clients can render speed effects honestly.
+    pub fn total_vel(&self) -> Vec3 {
+        self.vel.add(self.dash_vel).add(self.burst_vel)
     }
 
     fn core_height(&self) -> f64 {
@@ -634,6 +651,8 @@ impl World {
                 }
                 m.energy_max = (m.energy_max + ENERGY_PER_MODULE).min(ENERGY_CAP);
                 m.energy = m.energy_max;
+                // batteries are heavy: same speed penalty as a power module
+                m.battery_modules += 1;
             }
             PartKind::Plate => {
                 let Some(hp) = m.vessel_hp.get_mut(target) else {
@@ -692,9 +711,13 @@ impl World {
                 input: InputState::default(),
                 input_at_ms: u64::MAX, // fresh spawn: nothing stale yet
                 jump_latch: false,
+                burst_latch: false,
                 dash_vel: Vec3::default(),
+                burst_vel: Vec3::default(),
                 next_dash_ms: 0,
+                next_burst_ms: 0,
                 next_fire_ms: [0, 0],
+                battery_modules: 0,
             },
         );
     }
@@ -709,6 +732,9 @@ impl World {
             if input.jump {
                 m.jump_latch = true;
             }
+            if input.burst {
+                m.burst_latch = true;
+            }
             m.input = InputState {
                 throttle: input.throttle.clamp(-1.0, 1.0),
                 strafe: input.strafe.clamp(-1.0, 1.0),
@@ -717,6 +743,7 @@ impl World {
                 dash: input.dash,
                 jump: input.jump,
                 jet: input.jet,
+                burst: input.burst,
                 fire: input.fire,
             };
         }
@@ -830,7 +857,8 @@ impl World {
             }
             m.yaw += m.input.turn;
             m.pitch = m.input.pitch;
-            let speed = m.spec.chassis.speed(&m.vessel_hp.keys().cloned().collect());
+            // top speed includes module weight penalties (power + salvaged batteries)
+            let speed = m.current_speed();
             let (fx, fz) = (m.yaw.sin(), m.yaw.cos());
             let (rx, rz) = (m.yaw.cos(), -m.yaw.sin());
             m.vel = Vec3::new(
@@ -841,9 +869,25 @@ impl World {
             let dash_ok = m.spec.chassis.dash_allowed(&m.vessel_hp.keys().cloned().collect());
             if m.input.dash && dash_ok && now_ms >= m.next_dash_ms {
                 let dir = if m.vel.len() > 1e-9 { m.vel.scale(1.0 / m.vel.len()) } else { Vec3::new(fx, 0.0, fz) };
-                m.dash_vel = dir.scale(DASH_IMPULSE);
+                m.dash_vel = dir.scale(m.spec.chassis.dash_impulse());
                 m.next_dash_ms = now_ms + DASH_COOLDOWN_MS;
             }
+            // hyper-burst: double-tap edge (latched like jump), any chassis,
+            // horizontal only, works airborne, drains the shared battery
+            if (m.input.burst || m.burst_latch)
+                && now_ms >= m.next_burst_ms
+                && m.energy >= HYPER_BURST_COST
+            {
+                let dir = if m.vel.len() > 1e-9 {
+                    m.vel.scale(1.0 / m.vel.len())
+                } else {
+                    Vec3::new(fx, 0.0, fz)
+                };
+                m.energy -= HYPER_BURST_COST;
+                m.burst_vel = dir.scale(speed * HYPER_BURST_MULT);
+                m.next_burst_ms = now_ms + HYPER_BURST_COOLDOWN_MS;
+            }
+            m.burst_latch = false; // one tick's consideration per double-tap
             // vertical: jump from the ground, jets anywhere (fuel = battery)
             let ground = Self::ground_y(&obstacles, &structures, m.pos.x, m.pos.z, m.pos.y);
             let grounded = m.pos.y <= ground + 1e-6;
@@ -879,7 +923,7 @@ impl World {
             }
             m.pos.y = (m.pos.y + m.vy * dt).min(CEILING);
 
-            let total = m.vel.add(m.dash_vel);
+            let total = m.vel.add(m.dash_vel).add(m.burst_vel);
             let mut nx = m.pos.x + total.x * dt;
             let mut nz = m.pos.z + total.z * dt;
             nx = nx.clamp(-ARENA_HALF, ARENA_HALF);
@@ -916,6 +960,10 @@ impl World {
             m.dash_vel = m.dash_vel.scale(DASH_DECAY);
             if m.dash_vel.len() < 0.1 {
                 m.dash_vel = Vec3::default();
+            }
+            m.burst_vel = m.burst_vel.scale(HYPER_BURST_DECAY);
+            if m.burst_vel.len() < 0.1 {
+                m.burst_vel = Vec3::default();
             }
         }
         self.structures = structures;
@@ -1129,7 +1177,7 @@ impl World {
                     WeaponKind::Burst => {
                         let p = stats.projectile.unwrap();
                         for i in 0..3 {
-                            let spread = (i as f64 - 1.0) * 0.03;
+                            let spread = (i as f64 - 1.0) * 0.05;
                             let sdir = Self::aim_dir(
                                 self.mechs[&id].yaw + spread,
                                 self.mechs[&id].pitch,
@@ -1579,11 +1627,18 @@ mod tests {
         assert!(w.mech("a").unwrap().pos.z < 2.0);
     }
 
+    /// Shooter facing -z from in FRONT of b (bodies now always carry a pack,
+    /// which juts toward -z and would eclipse the core when shot from behind).
+    fn spawn_facing_neg_z(w: &mut World, id: &str, weapons: &[&str], z: f64) {
+        let spec = crate::parts::derive_spec(&body("biped", weapons, &[])).unwrap();
+        w.spawn_mech(id, id, spec, 0.0, z, std::f64::consts::PI);
+    }
+
     #[test]
     fn hitscan_hits_core_and_applies_damage() {
         let mut w = world();
-        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
-        spawn(&mut w, "b", "biped", &[], (0.0, 20.0)); // straight ahead, +z
+        spawn_facing_neg_z(&mut w, "a", &["cannon"], 40.0);
+        spawn(&mut w, "b", "biped", &[], (0.0, 20.0)); // straight ahead of a, -z
         let hp_before = w.mech("b").unwrap().vessel_hp["core"];
         let mut inp = input(0.0, 0.0);
         inp.fire = [true, false];
@@ -1678,7 +1733,7 @@ mod tests {
     #[test]
     fn hitscan_emits_a_tracer_ending_at_the_hit() {
         let mut w = world();
-        spawn(&mut w, "a", "biped", &["cannon"], (0.0, 0.0));
+        spawn_facing_neg_z(&mut w, "a", &["cannon"], 40.0);
         spawn(&mut w, "b", "biped", &[], (0.0, 20.0));
         let mut inp = input(0.0, 0.0);
         inp.fire = [true, false];
@@ -1687,10 +1742,11 @@ mod tests {
         assert_eq!(tracers.len(), 1);
         let t = &tracers[0];
         assert!(t.hit);
-        // arm-l muzzle: arm center (1.5, 3, 0) nudged 1.2 along the aim dir
-        assert_eq!((t.from.x, t.from.y, t.from.z), (1.5, 3.0, 1.2));
-        // b's core box starts at z = 19
-        assert!((t.to.z - 19.0).abs() < 1e-9, "to.z = {}", t.to.z);
+        // arm-l muzzle: arm center (1.5, 3, 40) nudged 1.2 along the -z aim dir
+        assert!((t.from.x - 1.5).abs() < 1e-9 && (t.from.y - 3.0).abs() < 1e-9);
+        assert!((t.from.z - 38.8).abs() < 1e-9, "from.z = {}", t.from.z);
+        // b's core box starts at z = 21 from this side
+        assert!((t.to.z - 21.0).abs() < 1e-9, "to.z = {}", t.to.z);
         // second read is empty (cleared)
         assert!(w.take_tracers().is_empty());
     }
@@ -1887,7 +1943,7 @@ mod tests {
         inp.fire = [true, false];
         tick(&mut w, "a", inp);
         assert_eq!(w.projectile_count(), 3);
-        assert_eq!(w.mech("a").unwrap().ammo[0], Some(120 - 3));
+        assert_eq!(w.mech("a").unwrap().ammo[0], Some(90 - 3));
     }
 
     #[test]
@@ -1991,6 +2047,113 @@ mod tests {
         let m = w.mech("a").unwrap();
         assert_eq!(m.energy_max, 150.0);
         assert_eq!(m.energy, 150.0);
+        // batteries are heavy: -0.5 top speed each, like a power module
+        assert_eq!(m.current_speed(), 14.0 - 0.5);
+    }
+
+    #[test]
+    fn destroyed_treads_crawl_instead_of_freezing() {
+        let mut w = world();
+        spawn(&mut w, "a", "tracked", &[], (0.0, 0.0));
+        w.mechs.get_mut("a").unwrap().vessel_hp.remove("treads");
+        assert_eq!(w.mech("a").unwrap().current_speed(), 1.0);
+        tick(&mut w, "a", input(1.0, 0.0));
+        let z = w.mech("a").unwrap().pos.z;
+        assert!((z - 1.0 * 0.05).abs() < 1e-9, "treadless crawl, z = {z}");
+    }
+
+    #[test]
+    fn quads_dash_with_a_softer_impulse() {
+        let mut w = world();
+        spawn(&mut w, "q", "quad", &[], (0.0, 0.0));
+        let mut inp = input(1.0, 0.0);
+        inp.dash = true;
+        tick(&mut w, "q", inp);
+        let m = w.mech("q").unwrap();
+        assert!(m.pos.z > 10.0 * 0.05, "dash should exceed quad top speed, z = {}", m.pos.z);
+        // impulse 22, one decay applied: 22 * 0.85
+        assert!((m.dash_vel_magnitude() - 22.0 * 0.85).abs() < 1e-9);
+        // quads missing a leg lose the dash
+        w.mechs.get_mut("q").unwrap().vessel_hp.remove("leg-bl");
+        w.mechs.get_mut("q").unwrap().dash_vel = Vec3::default();
+        w.mechs.get_mut("q").unwrap().next_dash_ms = 0;
+        tick(&mut w, "q", inp);
+        assert_eq!(w.mech("q").unwrap().dash_vel_magnitude(), 0.0);
+    }
+
+    #[test]
+    fn hyper_burst_impulse_energy_and_cooldown() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let e0 = w.mech("a").unwrap().energy;
+        let mut inp = input(1.0, 0.0);
+        inp.burst = true;
+        tick(&mut w, "a", inp);
+        let m = w.mech("a").unwrap();
+        // impulse = 4.2x top speed (14), one decay of 0.8 already applied
+        assert!((m.burst_vel_magnitude() - 14.0 * 4.2 * 0.8).abs() < 1e-9);
+        // z advanced by (speed + burst) * dt = (14 + 58.8) * 0.05
+        assert!((m.pos.z - (14.0 + 58.8) * 0.05).abs() < 1e-9, "z = {}", m.pos.z);
+        // 25 energy paid (regen trickles a little back per tick)
+        assert!(m.energy < e0 - 20.0, "energy = {}", m.energy);
+        let e1 = m.energy;
+        // inside the 900ms cooldown: no second impulse, no second drain
+        let mut inp2 = input(1.0, 0.0);
+        inp2.burst = true;
+        tick(&mut w, "a", inp2);
+        let m = w.mech("a").unwrap();
+        assert!(m.burst_vel_magnitude() < 58.8 * 0.8, "burst decays during cooldown");
+        assert!(m.energy > e1, "no new drain during cooldown");
+        // past the cooldown it fires again
+        w.set_input("a", inp2);
+        let now = w.now_ms + 1000;
+        w.step(now);
+        assert!((w.mech("a").unwrap().burst_vel_magnitude() - 58.8 * 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hyper_burst_latch_survives_input_overwrite() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        // 60Hz input stream: one packet carries the burst edge, the next
+        // (before any sim tick) overwrites it with burst=false
+        let mut edge = input(1.0, 0.0);
+        edge.burst = true;
+        w.set_input("a", edge);
+        w.set_input("a", input(1.0, 0.0)); // overwrite, still pre-tick
+        w.step(w.now_ms + 50);
+        assert!(w.mech("a").unwrap().burst_vel_magnitude() > 0.0, "latched burst must fire");
+        // consumed: the next tick does not re-fire it
+        let mag = w.mech("a").unwrap().burst_vel_magnitude();
+        w.set_input("a", input(1.0, 0.0));
+        w.step(w.now_ms + 1000); // past cooldown, but no new edge
+        assert!(w.mech("a").unwrap().burst_vel_magnitude() < mag);
+    }
+
+    #[test]
+    fn hyper_burst_requires_energy() {
+        let mut w = world();
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        w.mechs.get_mut("a").unwrap().energy = 10.0; // below the 25 cost
+        let mut inp = input(1.0, 0.0);
+        inp.burst = true;
+        tick(&mut w, "a", inp);
+        assert_eq!(w.mech("a").unwrap().burst_vel_magnitude(), 0.0);
+    }
+
+    #[test]
+    fn hyper_burst_stops_at_walls() {
+        let mut w = World::new(vec![Aabb {
+            min: Vec3 { x: -2.0, y: 0.0, z: 2.0 },
+            max: Vec3 { x: 2.0, y: 10.0, z: 4.0 },
+        }]);
+        spawn(&mut w, "a", "biped", &[], (0.0, 0.0));
+        let mut inp = input(1.0, 0.0);
+        inp.burst = true;
+        for _ in 0..10 {
+            tick(&mut w, "a", inp);
+        }
+        assert!(w.mech("a").unwrap().pos.z < 2.0, "burst must not tunnel walls");
     }
 
     #[test]
@@ -2421,8 +2584,12 @@ mod tests {
             _ => None,
         }).sum();
         assert_eq!(crush, CRUSH_CAP_PER_CASCADE);
-        let head_after: i64 = w.mech("b").unwrap().vessel_hp.values().sum();
-        assert_eq!(head_before - head_after, CRUSH_CAP_PER_CASCADE);
+        // post-merge bodies carry a head: the debris lands on it (topmost),
+        // destroys it (80 HP < the 100 cap), and the overkill vanishes with
+        // the vessel — so assert the decapitation, not an exact HP delta
+        let _ = head_before;
+        assert!(!w.mech("b").unwrap().vessel_hp.contains_key("head"));
+        assert!(facts.iter().any(|f| matches!(f, crate::model::Fact::PartDestroyed { victim, vessel, .. } if victim == "b" && vessel == "head")));
         assert!(
             !facts.iter().any(|f| matches!(f, crate::model::Fact::Damage { victim, .. } if victim == "c")),
             "mech beside the fall must be untouched: {facts:?}"

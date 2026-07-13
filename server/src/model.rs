@@ -19,6 +19,14 @@ pub const KILL_FEED_LEN: usize = 8;
 pub const DASH_IMPULSE: f64 = 30.0;
 pub const DASH_COOLDOWN_MS: u64 = 1200;
 
+// Hyper-burst: double-tap a movement key for a violent horizontal impulse
+// (4.2x top speed) on any chassis, paid from the shared battery.
+pub const HYPER_BURST_COST: f64 = 25.0;
+pub const HYPER_BURST_MULT: f64 = 4.2;
+pub const HYPER_BURST_COOLDOWN_MS: u64 = 900;
+/// Per-tick decay of the burst velocity (~0.3-0.4s of meaningful thrust).
+pub const HYPER_BURST_DECAY: f64 = 0.8;
+
 pub const SALVAGE_RANGE: f64 = 4.5; // Chebyshev, the "3x3 zone"
 pub const PART_TTL_MS: u64 = 120_000;
 
@@ -44,7 +52,7 @@ pub const GRAVITY: f64 = 40.0;
 pub const CEILING: f64 = 120.0;
 /// Inputs older than this are zeroed — a silent client stops acting.
 pub const INPUT_STALE_MS: u64 = 2000;
-pub const BLADE_COST: f64 = 15.0;
+pub const BLADE_COST: f64 = 25.0;
 pub const BLADE_RANGE: f64 = 4.5;
 pub const BLADE_ARC_DEG: f64 = 60.0;
 pub const LASER_DRAIN: f64 = 25.0; // per second of charge
@@ -136,6 +144,8 @@ pub struct InputState {
     pub jump: bool,
     #[serde(default)]
     pub jet: bool,
+    #[serde(default)]
+    pub burst: bool,
     pub fire: [bool; 2],
 }
 

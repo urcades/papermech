@@ -103,6 +103,17 @@ pub struct Engine {
     next_event_id: u64,
 }
 
+/// Pragmatic name hygiene: trim, collapse internal whitespace, strip
+/// control characters, cap at 24 chars. Empty results become "pilot".
+/// This is NOT identity — see README for the residual career-poisoning risk.
+fn sanitize_name(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = collapsed.chars().take(24).collect();
+    let name = name.trim().to_string();
+    if name.is_empty() { "pilot".to_string() } else { name }
+}
+
 const SPAWN_POINTS: [(f64, f64, f64); 4] = [
     (-48.0, -48.0, std::f64::consts::FRAC_PI_4),
     (48.0, 48.0, std::f64::consts::PI + std::f64::consts::FRAC_PI_4),
@@ -236,6 +247,15 @@ impl Engine {
             Ok(s) => s,
             Err(reason) => return vec![Outbound::To(conn_id, ServerMsg::Reject { reason })],
         };
+        // sanitize the client-chosen name, then dodge collisions with names
+        // already in use by other live connections this session ("-2", "-3")
+        let base = sanitize_name(&name);
+        let mut name = base.clone();
+        let mut n = 2;
+        while self.players.iter().any(|p| p.name == name) {
+            name = format!("{base}-{n}");
+            n += 1;
+        }
         // lowest free slot
         let slot = (1..=MAX_PLAYERS)
             .map(|n| format!("p{n}"))
@@ -390,7 +410,7 @@ impl Engine {
                     pos: m.pos,
                     yaw: m.yaw,
                     pitch: m.pitch,
-                    vel: m.vel,
+                    vel: m.total_vel(),
                     parts: m.vessel_hp.clone(),
                     alive: m.alive,
                     chassis: m.spec.chassis.name().to_string(),
@@ -674,6 +694,58 @@ mod tests {
         assert!(out.is_empty());
         let json = rx.recv().unwrap();
         assert!(json.contains("alice"), "{json}");
+    }
+
+    #[test]
+    fn names_are_sanitized() {
+        let mut e = fresh("sanitize");
+        join(&mut e, 1, "  al\u{7}ice   the\tqu ick brown fox jumped over  ");
+        let bound = e
+            .replay(None)
+            .into_iter()
+            .find_map(|f| match f {
+                Fact::NameBound { name, .. } => Some(name),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!bound.chars().any(|c| c.is_control()), "control chars stripped: {bound:?}");
+        assert!(!bound.contains("  "), "whitespace collapsed: {bound:?}");
+        assert!(bound.chars().count() <= 24, "capped at 24: {bound:?}");
+        assert!(bound.starts_with("alice"), "{bound:?}");
+        // fully-garbage names fall back to "pilot"
+        let mut e2 = fresh("sanitize2");
+        join(&mut e2, 1, " \u{1}\u{2}  ");
+        assert!(e2.replay(None).iter().any(|f| matches!(f, Fact::NameBound { name, .. } if name == "pilot")));
+    }
+
+    #[test]
+    fn duplicate_live_names_get_suffixed() {
+        let mut e = fresh("dupname");
+        join(&mut e, 1, "alice");
+        join(&mut e, 2, "alice");
+        join(&mut e, 3, "alice");
+        let names: Vec<String> = e
+            .replay(None)
+            .into_iter()
+            .filter_map(|f| match f {
+                Fact::NameBound { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, vec!["alice", "alice-2", "alice-3"]);
+        // once the original leaves, the base name is free again
+        e.apply(Cmd::Disconnect { conn_id: 1 });
+        join(&mut e, 4, "alice");
+        let last = e
+            .replay(None)
+            .into_iter()
+            .filter_map(|f| match f {
+                Fact::NameBound { name, .. } => Some(name),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(last, "alice");
     }
 
     #[test]
