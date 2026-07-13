@@ -56,8 +56,13 @@ export class Garage {
   private async loadCareer(): Promise<void> {
     if (this.career === null) {
       try {
-        const port = new URLSearchParams(location.search).get("server") ?? "3000";
-        const res = await fetch(`http://${location.hostname}:${port}/career`);
+        const server = new URLSearchParams(location.search).get("server");
+        const base = server
+          ? `http://${location.hostname}:${server}`
+          : location.port === "5173"
+            ? `http://${location.hostname}:3000`
+            : "";
+        const res = await fetch(`${base}/career`);
         if (!res.ok) return; // fail silently — career is garnish
         this.career = (await res.json()) as CareerRow[];
       } catch {

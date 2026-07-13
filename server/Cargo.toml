@@ -6,9 +6,10 @@ publish = false
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
-fold = { path = "../../untitled folder/bogkit/fold" }
-ese = { path = "../../untitled folder/bogkit/ese", features = ["dim-512", "quant-8"] }
-anny = { path = "../../untitled folder/bogkit/anny" }
+fold = { git = "https://github.com/flowercomputers/bogkit.git", rev = "32f0e009e3490158fcd5e69d4280578b9ccd4730" }
+ese = { git = "https://github.com/flowercomputers/bogkit.git", rev = "32f0e009e3490158fcd5e69d4280578b9ccd4730", features = ["dim-512", "quant-8"] }
+anny = { git = "https://github.com/flowercomputers/bogkit.git", rev = "32f0e009e3490158fcd5e69d4280578b9ccd4730" }
+tower-http = { version = "0.6", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

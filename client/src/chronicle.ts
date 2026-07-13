@@ -107,16 +107,21 @@ export class Chronicle {
 
   private async load(): Promise<void> {
     const params = new URLSearchParams(location.search);
-    const port = params.get("server") ?? "3000";
+    const server = params.get("server");
+    const base = server
+      ? `http://${location.hostname}:${server}`
+      : location.port === "5173"
+        ? `http://${location.hostname}:3000`
+        : "";
     try {
-      const res = await fetch(`http://${location.hostname}:${port}/replay`);
+      const res = await fetch(`${base}/replay`);
       if (!res.ok) throw new Error(`${res.status}`);
       this.facts = (await res.json()) as Fact[];
       this.cursor = this.facts.length;
       this.render();
     } catch {
       this.root.innerHTML = `<div class="chron-panel"><h1>MATCH CHRONICLE</h1>
-        <p class="chron-sub">could not fetch /replay from the server on :${port} — is it running?</p></div>`;
+        <p class="chron-sub">could not fetch /replay from the server — is it running?</p></div>`;
     }
   }
 

@@ -341,8 +341,12 @@ export class Game {
   }
 
   private connect(): void {
-    const port = new URLSearchParams(location.search).get("server") ?? "3000";
-    const url = `ws://${location.hostname}:${port}/ws`;
+    const server = new URLSearchParams(location.search).get("server");
+    const url = server
+      ? `ws://${location.hostname}:${server}/ws`
+      : location.port === "5173"
+        ? `ws://${location.hostname}:3000/ws`
+        : `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
     this.net = new Net(url);
     this.net.onMessage = (msg) => {
       switch (msg.type) {

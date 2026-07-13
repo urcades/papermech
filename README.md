@@ -24,8 +24,9 @@ body document, so the arm is *visibly gone* — no animation work required.
 
 ## Run it
 
-Requires the bogkit checkout as a sibling: `../untitled folder/bogkit`
-(the server depends on `fold` by path).
+The bogkit crates (`fold`, `ese`, `anny`) are pinned git dependencies on
+[flowercomputers/bogkit](https://github.com/flowercomputers/bogkit) — no local
+checkout needed.
 
 ```sh
 # terminal 1 — authoritative server (Rust, 20 Hz sim + fold views)

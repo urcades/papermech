@@ -1,0 +1,24 @@
+app = "papermech"
+primary_region = "ewr"
+
+[build]
+
+[env]
+MECH_PORT = "8080"
+MECH_DB = "/data/papermech.db"
+MECH_STATIC = "/app/dist"
+
+[[mounts]]
+source = "papermech_data"
+destination = "/data"
+
+[http_service]
+internal_port = 8080
+force_https = true
+auto_stop_machines = "off"
+auto_start_machines = true
+min_machines_running = 1
+
+[[vm]]
+size = "shared-cpu-1x"
+memory = "512mb"

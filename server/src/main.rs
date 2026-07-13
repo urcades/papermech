@@ -79,8 +79,15 @@ async fn serve(cmd_tx: mpsc::Sender<Cmd>, out_tx: broadcast::Sender<Outgoing>) {
         }
     });
 
-    let app = Router::new()
-        .route("/", get(index))
+    // Serve the built client if present (production / fly.io); in dev the
+    // vite server on :5173 owns the UI and this falls back to a hint page.
+    let static_dir = std::env::var("MECH_STATIC").unwrap_or_else(|_| "dist".into());
+    let app = if std::path::Path::new(&static_dir).join("index.html").exists() {
+        Router::new().fallback_service(tower_http::services::ServeDir::new(&static_dir))
+    } else {
+        Router::new().route("/", get(index))
+    };
+    let app = app
         .route("/ws", get(ws_upgrade))
         .route("/career", get(career))
         .route("/replay", get(replay))
