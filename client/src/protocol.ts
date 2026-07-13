@@ -18,6 +18,8 @@ export type Fact =
   | { name_bound: { event_id: number; player: string; name: string; at_ms: number } }
   | { ejected: { event_id: number; player: string; at_ms: number } };
 
+  | { part_restored: { event_id: number; player: string; vessel: string; at_ms: number } };
+
 export type MechView = {
   id: string;
   name: string;
@@ -76,6 +78,18 @@ export type ServerMsg =
   | { type: "sensor"; results: SensorHit[] }
   | { type: "obituary"; by_name: string; times: number }
   | { type: "pilot_docked" };
+
+  /** A depot retracted one Damage fact: visuals hint only — the retraction
+   *  already corrected the log; snapshots carry the restored HP. */
+  | { type: "repaired"; player: string; vessel: string; amount: number };
+
+/** Repair depot pads (x, z) + radius — mirrors server model.rs DEPOTS. */
+export const DEPOTS: [number, number][] = [
+  [0, 0],
+  [0, 22],
+  [0, -22],
+];
+export const DEPOT_RADIUS = 5.0;
 
 export type InputState = {
   throttle: number;

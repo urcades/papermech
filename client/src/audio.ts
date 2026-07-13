@@ -264,6 +264,12 @@ export class Sfx {
     this.tone("square", 990, 1480, 0.07, 0.12);
   }
 
+  /** Depot repair blip: a soft rising two-note chime, gentler than pickup. */
+  repair(): void {
+    this.tone("sine", 520, 780, 0.09, 0.09);
+    this.tone("sine", 780, 1040, 0.12, 0.07);
+  }
+
   uiTick(): void {
     this.noise(0.018, 0.06, 0, { type: "bandpass", from: 2600, q: 1.5 });
   }

@@ -17,6 +17,9 @@ import { statusLines } from "./profiles";
 import { CASCADE_FEED_MIN, TerrainMirror, cellSize, groupTerrainFacts, isDestructible, structureDims, voxelCenter, voxelId, type CityTuple } from "./terrain";
 import type { Fact, GameStateView, InputState, MechView, PilotView, Snapshot, TerrainStructView } from "./protocol";
 
+import { DEPOTS, DEPOT_RADIUS } from "./protocol";
+import type { Fact, GameStateView, InputState, MechView, Snapshot, TerrainStructView } from "./protocol";
+
 const ARENA_HALF = 60;
 /** Hold X this long to punch out. */
 const EJECT_HOLD_MS = 500;
@@ -425,6 +428,11 @@ export class Game {
           // reached a garage pad on foot: re-mech via the garage
           document.exitPointerLock();
           this.garage.show("PILOT RECOVERED — rebuild and redeploy");
+
+        case "repaired":
+          // a Damage fact was RETRACTED server-side; the snapshot already
+          // carries the restored HP — this is purely the sparkle + chime
+          this.repairFx(msg.player);
           break;
       }
     };
@@ -502,6 +510,26 @@ export class Game {
         this.ejectSent = false;
       }
       this.flashFeed(`${fact.ejected.player} punched out — pilot on foot`);
+
+    // limb regrowth: the recorded destruction patch runs in reverse
+    // (paperfold invertPatch) and papermold re-judges — SENSORS OFFLINE
+    // un-flips when the head regrows
+    if ("part_restored" in fact) {
+      const { player, vessel } = fact.part_restored;
+      if (player === this.playerId) {
+        this.mirror.applyFact(fact);
+        // a regrown arm returns with its original weapon — read it back
+        // off the inverted patch's own result, never guessed
+        const el = this.mirror.body.vessels[vessel]?.contains?.find((e) => e.kind === "weapon");
+        if (el && (vessel === "arm-l" || vessel === "arm-r")) {
+          this.myWeapons[vessel === "arm-l" ? 0 : 1] = el.type ?? null;
+        }
+        if (this.inventory.visible) this.refreshInventory();
+        this.flashFeed(`${vessel} restored`);
+      } else {
+        this.flashFeed(`${player} regrew a ${vessel}`);
+      }
+      this.repairFx(player);
       return;
     }
     // own mech: run the full relay — patch, re-judge, HUD flips
@@ -786,6 +814,22 @@ export class Game {
       rim.rotation.x = -Math.PI / 2;
       rim.position.set(px, 0.1, pz);
       this.scene.add(pad, rim);
+
+    // repair depot pads: glowing green-cross landmarks (mirrors DEPOTS)
+    const padMat = new THREE.MeshLambertMaterial({ color: 0x123a24, emissive: 0x0c4a26, flatShading: true });
+    const crossMat = new THREE.MeshBasicMaterial({ color: 0x5cff9b });
+    for (const [dx, dz] of DEPOTS) {
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(DEPOT_RADIUS * 2, 0.3, DEPOT_RADIUS * 2), padMat);
+      pad.position.set(dx, 0.15, dz);
+      this.scene.add(pad);
+      for (const [w, d] of [
+        [DEPOT_RADIUS * 1.4, 1.2],
+        [1.2, DEPOT_RADIUS * 1.4],
+      ]) {
+        const bar = new THREE.Mesh(new THREE.BoxGeometry(w, 0.12, d), crossMat);
+        bar.position.set(dx, 0.38, dz);
+        this.scene.add(bar);
+      }
     }
     this.scatterClutter();
     const wallMat = new THREE.MeshLambertMaterial({ color: 0x2a2233, flatShading: true });
@@ -995,6 +1039,16 @@ export class Game {
       return { ...pb, pos: { x: lerp(pa.pos.x, pb.pos.x), y: lerp(pa.pos.y, pb.pos.y), z: lerp(pa.pos.z, pb.pos.z) } };
     });
     return { ...b.snap, mechs, pilots };
+  }
+
+  /** Green depot sparkle + soft chime at a mech's hull. */
+  private repairFx(mechId: string): void {
+    const snap = this.snapshots[this.snapshots.length - 1]?.snap;
+    const m = snap?.mechs.find((x) => x.id === mechId);
+    if (!m) return;
+    const y = m.pos.y + (CORE_HEIGHT[m.chassis as ChassisKind] ?? 3);
+    this.fx.repairSparkle(new THREE.Vector3(m.pos.x, y, m.pos.z));
+    if (mechId === this.playerId) sfx.repair();
   }
 
   private explodeAt(mechId: string, size: number, vessel?: string): void {
@@ -1302,9 +1356,18 @@ export class Game {
         ? `<div class="meter"><span>OS</span><div class="bar"><div class="fill os" style="width:${ospct.toFixed(0)}%;background:#bfe4ff;box-shadow:0 0 6px #8fc9ff"></div></div>
         <small>${Math.round(me.overshield)}/${Math.round(me.overshield_max)}</small></div>`
         : "";
+    // standing on a depot pad: promise the mechanic on the HUD, and tint
+    // the EN meter row green while the pad works on you
+    const onDepot =
+      me.alive && DEPOTS.some(([dx, dz]) => (me.pos.x - dx) ** 2 + (me.pos.z - dz) ** 2 <= DEPOT_RADIUS ** 2);
+    const depotNote = onDepot
+      ? `<div class="depot" style="color:#5cff9b;text-shadow:0 0 8px #1c7a44">REPAIR DEPOT — hold position</div>`
+      : "";
+    const enTint = onDepot ? "filter:hue-rotate(90deg) saturate(1.4);" : "";
     const meters = `
+      ${depotNote}
       ${osBar}
-      <div class="meter"><span>EN</span><div class="bar"><div class="fill en ${me.jet_locked ? "locked" : ""}" style="width:${epct.toFixed(0)}%"></div></div>
+      <div class="meter" style="${enTint}"><span>EN</span><div class="bar"><div class="fill en ${me.jet_locked ? "locked" : ""}" style="width:${epct.toFixed(0)}%"></div></div>
         <small>${Math.round(me.energy)}/${Math.round(me.energy_max)}</small></div>
       ${me.charge > 0 ? `<div class="meter"><span>CHG</span><div class="bar"><div class="fill chg" style="width:${(me.charge * 100).toFixed(0)}%"></div></div></div>` : ""}
       ${me.shielded ? `<div class="shielded">AEGIS ACTIVE</div>` : ""}`;

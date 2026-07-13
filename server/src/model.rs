@@ -108,6 +108,28 @@ pub const CRUSH_RADIUS: f64 = 1.4;
 /// Every Nth voxel destroyed in a structure drops salvage at its base.
 pub const TERRAIN_SALVAGE_EVERY: u64 = 6;
 
+// Repair depots: stand on a pad, take no damage for the quiet window, and
+// the server RETRACTS your most recent Damage facts (tx.remove on the fold
+// stream — every downstream view repairs itself) at 1/s, restoring hull.
+// With no retractable damage left, severed vessels regrow one per 3s
+// (PartRestored facts; clients invert the recorded destruction patch).
+pub const DEPOTS: &[(f64, f64)] = &[(0.0, 0.0), (0.0, 22.0), (0.0, -22.0)];
+pub const DEPOT_RADIUS: f64 = 5.0;
+/// No-damage window before a depot starts working on you.
+pub const REPAIR_QUIET_MS: u64 = 2000;
+/// One Damage fact retracted per interval while hull repair runs.
+pub const REPAIR_INTERVAL_MS: u64 = 1000;
+/// One severed vessel restored per interval once the hull is clean.
+pub const REGROW_INTERVAL_MS: u64 = 3000;
+/// A regrown arm returns with its original weapon and this ammo fraction.
+pub const REGROW_AMMO_FRAC: f64 = 0.25;
+/// Regrowth priority: most tactical first. Vessels not listed regrow last,
+/// in name order.
+pub const REGROW_ORDER: &[&str] = &[
+    "head", "pack", "arm-l", "arm-r", "leg-l", "leg-r", "leg-fl", "leg-fr", "leg-bl", "leg-br",
+    "treads", "shield-gen", "fuel-tank",
+];
+
 /// The one durable fact type flowing through the fold pipeline.
 /// Externally tagged (serde default) because fold's storage encoding
 /// (postcard) cannot represent internally-tagged enums. On the JSON wire a
@@ -132,6 +154,11 @@ pub enum Fact {
     /// before this variant existed must be wiped with MECH_FRESH=1 only if
     /// they were produced by a NEWER binary; appending is otherwise safe.
     Ejected { event_id: u64, player: String, at_ms: u64 },
+
+    /// A repair depot regrew a severed vessel. Appended AFTER NameBound —
+    /// variant order is frozen for stored postcard data (old DBs decode by
+    /// index; use MECH_FRESH=1 only if you want a clean slate anyway).
+    PartRestored { event_id: u64, player: String, vessel: String, at_ms: u64 },
 }
 
 impl Fact {
@@ -145,7 +172,9 @@ impl Fact {
             | Fact::Salvaged { event_id, .. }
             | Fact::TerrainDestroyed { event_id, .. }
             | Fact::NameBound { event_id, .. }
-            | Fact::Ejected { event_id, .. } => *event_id,
+            | Fact::Ejected { event_id, .. }
+
+            | Fact::PartRestored { event_id, .. } => *event_id,
         }
     }
 }
@@ -373,6 +402,11 @@ pub enum ServerMsg {
     /// Targeted at an on-foot pilot who reached a garage pad: open the
     /// garage and rebuild. Serialize-only, appended last.
     PilotDocked,
+
+    /// A depot retracted one Damage fact: hull HP came back. Serialize-only
+    /// visuals hint (green sparkle / chime) — NOT a fact; the retraction
+    /// already corrected the log and every view. Snapshots carry the HP.
+    Repaired { player: String, vessel: String, amount: i64 },
 }
 
 #[cfg(test)]
@@ -390,6 +424,8 @@ mod tests {
             Fact::TerrainDestroyed { event_id: 6, structure: "bldg-2".into(), voxel: "vx-1-0-3".into(), by: "a".into(), at_ms: 60 },
             Fact::NameBound { event_id: 7, player: "p1".into(), name: "alice".into(), at_ms: 70 },
             Fact::Ejected { event_id: 8, player: "p1".into(), at_ms: 80 },
+
+            Fact::PartRestored { event_id: 9, player: "p1".into(), vessel: "arm-l".into(), at_ms: 90 },
         ];
         for f in facts {
             let json = serde_json::to_string(&f).unwrap();
